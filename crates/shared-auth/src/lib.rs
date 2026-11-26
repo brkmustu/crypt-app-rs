@@ -38,6 +38,8 @@ pub enum AuthError {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Claims {
     pub sub: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_id: Option<String>,
     pub iss: String,
     pub aud: String,
     pub jti: String,
@@ -272,10 +274,30 @@ impl JwtIssuer {
 
     /// Issue a fresh Ed25519 (EdDSA) JWT for `subject` with a unique `jti` session ID.
     pub fn issue(&self, subject: &str) -> Result<(Zeroizing<String>, Claims), AuthError> {
+        self.issue_for_device(subject, None)
+    }
+
+    /// Issue a fresh Ed25519 (EdDSA) JWT optionally bound to a verified `device_id`.
+    pub fn issue_for_device(
+        &self,
+        subject: &str,
+        device_id: Option<&str>,
+    ) -> Result<(Zeroizing<String>, Claims), AuthError> {
         let subject = subject.trim();
         if subject.is_empty() {
             return Err(AuthError::SigningError);
         }
+
+        let device_id = match device_id {
+            Some(id) => {
+                let trimmed = id.trim();
+                if trimmed.is_empty() {
+                    return Err(AuthError::SigningError);
+                }
+                Some(trimmed.to_string())
+            }
+            None => None,
+        };
 
         let now = chrono::Utc::now().timestamp();
         let exp = now
@@ -283,6 +305,7 @@ impl JwtIssuer {
             .ok_or(AuthError::SigningError)?;
         let claims = Claims {
             sub: subject.to_string(),
+            device_id,
             iss: self.issuer.clone(),
             aud: self.audience.clone(),
             jti: Uuid::new_v4().to_string(),
@@ -437,6 +460,7 @@ pub fn extract_token_from_headers(
 pub struct AuthenticatedUser {
     pub user_id: String,
     pub session_id: String,
+    pub device_id: Option<String>,
     pub claims: Claims,
 }
 
@@ -484,6 +508,7 @@ impl actix_web::FromRequest for AuthenticatedUser {
             Ok(claims) => std::future::ready(Ok(Self {
                 user_id: claims.sub.clone(),
                 session_id: claims.jti.clone(),
+                device_id: claims.device_id.clone(),
                 claims,
             })),
             Err(_) => std::future::ready(Err(InternalError::from_response(
@@ -550,6 +575,12 @@ mod tests {
         let decoded = verifier.verify(&token).unwrap();
         assert_eq!(decoded, claims);
         assert_eq!(decoded.sub, "alice");
+        assert_eq!(decoded.device_id, None);
+
+        let (dev_token, dev_claims) = issuer.issue_for_device("alice", Some("dev-123")).unwrap();
+        let decoded_dev = verifier.verify(&dev_token).unwrap();
+        assert_eq!(decoded_dev, dev_claims);
+        assert_eq!(decoded_dev.device_id.as_deref(), Some("dev-123"));
     }
 
     #[test]
@@ -607,6 +638,7 @@ mod tests {
         let now = chrono::Utc::now().timestamp();
         let forged_claims = Claims {
             sub: "admin".to_string(),
+            device_id: None,
             iss: "iss-a".to_string(),
             aud: "aud-a".to_string(),
             jti: Uuid::new_v4().to_string(),

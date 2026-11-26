@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "backend",
     "crates/shared-auth",
+    "crates/shared-db",
     "crates/shared-protocol",
     "crates/vault-core",
     "services/crypt-gate",
@@ -20,6 +21,7 @@ license = "MIT"
 # Workspace crates
 backend = { path = "backend" }
 shared-auth = { path = "crates/shared-auth" }
+shared-db = { path = "crates/shared-db" }
 shared-protocol = { path = "crates/shared-protocol" }
 vault-core = { path = "crates/vault-core" }
 
@@ -48,6 +50,7 @@ actix-ws = "0.3"
 futures-util = "0.3"
 tokio = { version = "1.43", features = ["rt-multi-thread", "macros", "sync", "time", "signal", "fs"] }
 iggy = "0.12"
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres"] }
 
 # Serialization, errors & observability
 serde = { version = "1.0", features = ["derive"] }

@@ -42,8 +42,8 @@ Projenin ana hedefine (birden fazla istemci arasında aynı kullanıcı hesabı 
 
 ### Faz Planı
 - [x] **Faz 1 (Tamamlandı):** Protokol spesifikasyonu ([`docs/VAULT-SPEC.md`](VAULT-SPEC.md)) ve `crates/vault-core` (Matruşka/yan yana `VaultBlob`, Recovery Key, Chunked File AEAD, `DeviceIdentity`/`DeviceTrustCert`, `TransferEnvelope`, `.cvault` paketleme — `19/19` workspace testi ve sıkı `clippy` geçti).
-- [ ] **Faz 2 (Sıradaki):** `docker-compose.yml` içine **ScramDB** entegrasyonu, kalıcı kullanıcı/cihaz/revocation şeması, Cihaz Güven Zinciri (`QR/SAS`) ve mobil PoP/JWT kimlik doğrulama uç noktaları (`key-gate`, `shared-auth`).
-- [ ] **Faz 3:** Mevcut `crypt-gate` / `crypt-processor` ikilisinin **`vault-relay` + Apache Iggy** sıfır-bilgi hibrit aktarım & senkronizasyon altyapısına evrilmesi (`PushOnce` + `SyncUpdate`, `DeliveryAck`, `EncryptedChunk` blob uç noktaları).
+- [x] **Faz 2 (Tamamlandı):** `docker-compose.yml` içine **ScramDB** (`scramdb/scramdb:latest`, `--pg-address 0.0.0.0:5432`, `SCRAMDB_INITIAL_PASSWORD`) entegrasyonu, `crates/shared-db` kalıcı şeması, Cihaz Güven Zinciri (`QR/SAS`, `DeviceTrustCert`) ve mobil Ed25519 PoP/JWT kimlik doğrulama uç noktaları (`key-gate`, `jwt-validator`, `shared-auth`) — `19/19` çevrimdışı test, `clippy` (`0` uyarı/hata), **`9/9` canlı ScramDB E2E testi** (`0.88s`) ve `nginx -t` geçti.
+- [ ] **Faz 3 (Sıradaki):** Mevcut `crypt-gate` / `crypt-processor` ikilisinin **`vault-relay` + Apache Iggy + ScramDB** sıfır-bilgi hibrit aktarım & senkronizasyon altyapısına evrilmesi (`PushOnce` + `SyncUpdate`, `DeliveryAck`, `EncryptedChunk` blob uç noktaları).
 - [ ] **Faz 4:** `crates/vault-wasm` + SvelteKit 2 **Web İstemcisi** (Web Worker kripto motoru, Matruşka/yan yana Kasa Gezgini, dosya yükleme/indirme, QR/SAS cihaz eşleştirme).
 - [ ] **Faz 5:** **Tauri v2 Mobile (Android & iOS)** istemcisi + gömülü SQLite çevrimdışı kasa deposu, biyometri/Keystore koruması ve Web ↔ Mobil canlı aktarım testleri.
 - [ ] **Faz 6:** Tam sistem güvenlik denetimi (`run-3`) ve çoklu istemcili canlı E2E doğrulama.
@@ -98,4 +98,4 @@ git pull origin master
 ```
 
 ### Bir Sonraki Oturumda Başlangıç İstemi
-> `docs/VAULT-SPEC.md ve docs/ROADMAP.md Faz 2 kapsamına göre docker-compose.yml içine ScramDB (PostgreSQL wire v3) ekle, kalıcı kullanıcı/cihaz güven zinciri şemasını ve key-gate cihaz kayıt/QR-SAS onay/mobil PoP kimlik doğrulama uç noktalarını uygula.`
+> `docs/VAULT-SPEC.md ve docs/ROADMAP.md Faz 3 kapsamına göre vault-relay + Apache Iggy + ScramDB üzerinde sıfır-bilgi hibrit aktarım & senkronizasyon altyapısını (PushOnce + SyncUpdate, DeliveryAck, EncryptedChunk blob depolama ve cihaz-izole WSS teslimatı) uygula.`

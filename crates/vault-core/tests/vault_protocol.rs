@@ -5,7 +5,8 @@ use vault_core::{
     DeviceIdentity, KdfParams, MAX_VAULT_DEPTH, PROD_MAX_M_COST_KIB, PROD_MIN_M_COST_KIB,
     PROD_MIN_T_COST, PortableVaultBundle, RecoveryKey, TransferMode, VaultBlob, VaultError,
     VaultItem, VaultMetadata, VaultPayload, cascade, decrypt_file_chunks, encrypt_file_chunks,
-    open_transfer, seal_transfer, sign_delivery_ack, verify_delivery_ack, verify_trust_cert,
+    open_transfer, seal_transfer, sign_delivery_ack, sign_device_auth_challenge,
+    verify_delivery_ack, verify_device_auth_challenge, verify_trust_cert,
 };
 
 fn test_kdf() -> KdfParams {
@@ -477,6 +478,51 @@ fn device_identity_trust_cert_and_sas_verification() {
     forged.subject.created_at += 1;
     assert_eq!(
         verify_trust_cert(&forged, &dev_a_pub, user_id, now + 100).unwrap_err(),
+        VaultError::TrustCertInvalid
+    );
+
+    // Ed25519 PoP challenge signing & verification
+    let nonce_b64 = BASE64.encode(b"random-challenge-nonce-32-bytes!");
+    let sig_b64 =
+        sign_device_auth_challenge(&dev_b, user_id, "chg-001", &nonce_b64, now + 120).unwrap();
+    assert!(
+        verify_device_auth_challenge(&dev_b_pub, user_id, "chg-001", &nonce_b64, now + 120, &sig_b64)
+            .is_ok()
+    );
+    assert_eq!(
+        verify_device_auth_challenge(
+            &dev_b_pub,
+            "eve",
+            "chg-001",
+            &nonce_b64,
+            now + 120,
+            &sig_b64
+        )
+        .unwrap_err(),
+        VaultError::TrustCertInvalid
+    );
+    assert_eq!(
+        verify_device_auth_challenge(
+            &dev_b_pub,
+            user_id,
+            "chg-001",
+            &BASE64.encode(b"tampered-nonce"),
+            now + 120,
+            &sig_b64
+        )
+        .unwrap_err(),
+        VaultError::TrustCertInvalid
+    );
+    assert_eq!(
+        verify_device_auth_challenge(
+            &dev_a_pub,
+            user_id,
+            "chg-001",
+            &nonce_b64,
+            now + 120,
+            &sig_b64
+        )
+        .unwrap_err(),
         VaultError::TrustCertInvalid
     );
 }

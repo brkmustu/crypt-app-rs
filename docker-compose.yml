@@ -1,4 +1,18 @@
 services:
+  scramdb:
+    image: scramdb/scramdb:latest
+    container_name: crypt-app-scramdb
+    restart: unless-stopped
+    command:
+      - "--pg-address"
+      - "0.0.0.0:5432"
+    environment:
+      SCRAMDB_INITIAL_PASSWORD: ${SCRAMDB_PASSWORD:-scramdb-dev-password}
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - scramdb_data:/var/lib/scramdb
+
   iggy:
     image: apache/iggy:latest
     container_name: crypt-app-iggy
@@ -18,4 +32,5 @@ services:
       - iggy_data:/local_data
 
 volumes:
+  scramdb_data:
   iggy_data:

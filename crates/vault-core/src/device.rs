@@ -378,6 +378,83 @@ pub fn verify_trust_cert(
         .map_err(|_| VaultError::TrustCertInvalid)
 }
 
+/// Sign a single-use server authentication challenge with a device's `Ed25519` private key.
+pub fn sign_device_auth_challenge(
+    identity: &DeviceIdentity,
+    user_id: &str,
+    challenge_id: &str,
+    nonce_b64: &str,
+    expires_at: i64,
+) -> Result<String, VaultError> {
+    if user_id.trim().is_empty() || challenge_id.trim().is_empty() || nonce_b64.trim().is_empty() {
+        return Err(VaultError::InvalidInput(
+            "Challenge signing fields must not be empty".to_string(),
+        ));
+    }
+    let msg = build_auth_challenge_message(
+        user_id,
+        &identity.device_id,
+        challenge_id,
+        nonce_b64,
+        expires_at,
+    )?;
+    let sig = identity.signing_key.sign(&msg);
+    Ok(BASE64.encode(sig.to_bytes()))
+}
+
+/// Strictly verify a device's `Ed25519` Proof-of-Possession challenge signature.
+pub fn verify_device_auth_challenge(
+    public_id: &DevicePublicIdentity,
+    user_id: &str,
+    challenge_id: &str,
+    nonce_b64: &str,
+    expires_at: i64,
+    signature_b64: &str,
+) -> Result<(), VaultError> {
+    if user_id.trim().is_empty() || challenge_id.trim().is_empty() || nonce_b64.trim().is_empty() {
+        return Err(VaultError::TrustCertInvalid);
+    }
+    public_id.verify_self_consistency()?;
+
+    let sig_vec = BASE64
+        .decode(signature_b64)
+        .map_err(|_| VaultError::TrustCertInvalid)?;
+    let sig_arr: [u8; 64] = sig_vec
+        .as_slice()
+        .try_into()
+        .map_err(|_| VaultError::TrustCertInvalid)?;
+    let signature = Signature::from_bytes(&sig_arr);
+
+    let msg = build_auth_challenge_message(
+        user_id,
+        &public_id.device_id,
+        challenge_id,
+        nonce_b64,
+        expires_at,
+    )?;
+
+    let vk = public_id.verifying_key()?;
+    vk.verify_strict(&msg, &signature)
+        .map_err(|_| VaultError::TrustCertInvalid)
+}
+
+fn build_auth_challenge_message(
+    user_id: &str,
+    device_id: &str,
+    challenge_id: &str,
+    nonce_b64: &str,
+    expires_at: i64,
+) -> Result<Vec<u8>, VaultError> {
+    let mut buf = AadBuilder::new();
+    buf.push_str("crypt-app:device-auth-challenge:v1")?;
+    buf.push_str(user_id)?;
+    buf.push_str(device_id)?;
+    buf.push_str(challenge_id)?;
+    buf.push_str(nonce_b64)?;
+    buf.push_u64(u64::try_from(expires_at).map_err(|_| VaultError::TrustCertInvalid)?);
+    Ok(buf.finish())
+}
+
 fn derive_device_id(ed25519_pub: &[u8], mlkem_ek: &[u8], x25519_pub: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(b"crypt-app:device-id:v1");

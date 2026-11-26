@@ -6,7 +6,10 @@ pub mod kdf;
 pub mod transfer;
 pub mod vault;
 
-pub use device::{DEVICE_TRUST_VERSION, DeviceIdentity, DevicePublicIdentity, DeviceTrustCert, verify_trust_cert};
+pub use device::{
+    DEVICE_TRUST_VERSION, DeviceIdentity, DevicePublicIdentity, DeviceTrustCert,
+    sign_device_auth_challenge, verify_device_auth_challenge, verify_trust_cert,
+};
 pub use error::VaultError;
 pub use files::{
     ChunkRef, DEFAULT_CHUNK_SIZE, EncryptedFileChunk, EncryptedFileManifest,
