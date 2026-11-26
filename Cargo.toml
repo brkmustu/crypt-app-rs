@@ -1,3 +1,61 @@
 [workspace]
 resolver = "2"
-members = ["backend", "services/crypt-gate", "services/crypt-processor", "services/jwt-validator", "services/key-gate"]
+members = [
+    "backend",
+    "crates/shared-auth",
+    "crates/shared-protocol",
+    "services/crypt-gate",
+    "services/crypt-processor",
+    "services/jwt-validator",
+    "services/key-gate",
+]
+
+[workspace.package]
+version = "0.2.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+# Workspace crates
+backend = { path = "backend" }
+shared-auth = { path = "crates/shared-auth" }
+shared-protocol = { path = "crates/shared-protocol" }
+
+# Post-quantum & hybrid cryptography
+ml-kem = { version = "0.3", features = ["getrandom", "zeroize"] }
+x25519-dalek = { version = "3.0", features = ["getrandom", "static_secrets", "zeroize"] }
+aes-gcm-siv = { version = "0.12", features = ["zeroize"] }
+chacha20poly1305 = { version = "0.11", features = ["zeroize"] }
+hkdf = "0.13"
+sha2 = "0.11"
+zeroize = { version = "1.8", features = ["derive"] }
+getrandom = { version = "0.4", features = ["sys_rng"] }
+rand_core = "0.10"
+base64 = "0.22"
+
+# Authentication & passwords
+ed25519-dalek = { version = "3.0", features = ["pkcs8", "pem", "rand_core", "zeroize"] }
+argon2 = { version = "0.6", features = ["zeroize"] }
+jsonwebtoken = { version = "12.0", features = ["rust_crypto"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+uuid = { version = "1.11", features = ["v4"] }
+
+# Web, async & messaging
+actix-web = { version = "4.9", features = ["macros"] }
+actix-ws = "0.3"
+futures-util = "0.3"
+tokio = { version = "1.43", features = ["rt-multi-thread", "macros", "sync", "time", "signal", "fs"] }
+iggy = "0.12"
+
+# Serialization, errors & observability
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true

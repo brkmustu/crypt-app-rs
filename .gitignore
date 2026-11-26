@@ -1,5 +1,7 @@
 /node_modules
 /target
-/Cargo.lock
-/pnpm-lock.yaml
 /security-audit-skill
+/.dev-secrets/
+/.env
+/frontend/.svelte-kit/
+/frontend/build/

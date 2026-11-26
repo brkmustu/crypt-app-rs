@@ -1,0 +1,21 @@
+[package]
+name = "shared-auth"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+actix = ["dep:actix-web"]
+
+[dependencies]
+actix-web = { workspace = true, optional = true }
+chrono.workspace = true
+ed25519-dalek.workspace = true
+getrandom.workspace = true
+jsonwebtoken.workspace = true
+serde.workspace = true
+shared-protocol.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+zeroize.workspace = true

@@ -1,6 +1,11 @@
 [package]
 name = "jwt-validator"
-version = "0.1.0"
-edition = "2021"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
 
 [dependencies]
+actix-web.workspace = true
+shared-auth = { workspace = true, features = ["actix"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true

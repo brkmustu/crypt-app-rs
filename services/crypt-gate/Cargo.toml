@@ -1,16 +1,17 @@
 [package]
 name = "crypt-gate"
-version = "0.1.0"
-edition = "2021"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
 
 [dependencies]
-backend = { path = "../../backend" }
-actix-web = { version = "4.4.1", features = ["macros"] }
-actix-cors = "0.7.0"
-serde = { version = "1.0", features = ["derive"] }
-hex = "0.4"
-serde_json = "1.0.134"
-base64 = "0.22.1"
-derive_more = { version = "1.0.0", features = ["full"] }
-lapin = "2.5.0"
-uuid = { version = "1.11.0", features = ["v4"] }
+actix-web.workspace = true
+iggy.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+shared-auth = { workspace = true, features = ["actix"] }
+shared-protocol.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true

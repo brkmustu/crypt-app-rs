@@ -1,0 +1,11 @@
+[package]
+name = "shared-protocol"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+backend.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+zeroize.workspace = true

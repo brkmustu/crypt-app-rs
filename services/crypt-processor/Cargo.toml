@@ -1,18 +1,22 @@
 [package]
 name = "crypt-processor"
-version = "0.1.0"
-edition = "2021"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
 
 [dependencies]
-backend = { path = "../../backend" }
-actix-web = { version = "4.4.1", features = ["macros"] }
-actix-ws = "0.3.0"
-tokio = { version = "1.0", features = ["full"] }
-lapin = "2.3"
-futures-util = "0.3.31"
-tokio-tungstenite = "0.26.1"
-serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
-hex = "0.4"
-uuid = { version = "1.11.0", features = ["v4"] }
-actix-cors = "0.7.0"
+actix-web.workspace = true
+actix-ws.workspace = true
+backend.workspace = true
+futures-util.workspace = true
+iggy.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+shared-auth = { workspace = true, features = ["actix"] }
+shared-protocol.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+zeroize.workspace = true

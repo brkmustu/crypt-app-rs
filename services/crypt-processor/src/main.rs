@@ -1,351 +1,293 @@
 mod error;
+mod ws;
 
-use lapin::{Connection, ConnectionProperties, options::*, types::FieldTable};
-use tokio_tungstenite::connect_async;
-use futures_util::{StreamExt, SinkExt};
-use serde::{Deserialize, Serialize};
-use backend::crypt::{CryptService, EncryptedData};
-use uuid::Uuid;
+use std::env;
+use std::path::Path;
 use std::sync::Arc;
-use tokio::sync::Mutex;
-use error::{ProcessError, ProcessResponse};
-use actix_web::{web, App, HttpServer, get, Error, HttpRequest, HttpResponse};
-use actix_ws::Message as WsMessage;
-use std::time::Duration;
-use tokio::sync::mpsc;
-use std::collections::HashMap;
-use actix_cors::Cors;
 
-#[derive(Deserialize, Serialize, Clone, Debug)]
-struct CryptMessage {
-    id: String,
-    operation: String,
-    data: String,
+use actix_web::{App, HttpResponse, HttpServer, get, web};
+use backend::{CryptService, EncryptedEnvelope, KeyStore};
+use error::ProcessError;
+use futures_util::StreamExt;
+use iggy::prelude::*;
+use shared_auth::JwtVerifier;
+use shared_protocol::{
+    CryptJobMessage, CryptOperation, IggyConfig, WebSocketResponse, normalize_context,
+};
+use tracing::{error, info, warn};
+use ws::{OriginAllowlist, WebSocketManager, websocket};
+use zeroize::Zeroizing;
+
+#[get("/health")]
+async fn health() -> HttpResponse {
+    HttpResponse::Ok().json(serde_json::json!({ "status": "ok" }))
 }
 
-#[derive(Serialize, Debug)]
-struct WebSocketResponse {
-    success: bool,
-    message_id: String,
-    data: Option<String>,
-    error: Option<String>,
-}
+async fn process_job(
+    job: CryptJobMessage,
+    expected_op: CryptOperation,
+    crypt_service: Arc<CryptService>,
+) -> WebSocketResponse {
+    if job.operation != expected_op {
+        warn!(
+            message_id = %job.message_id,
+            user_id = %job.user_id,
+            "Rejected job with mismatched topic operation"
+        );
+        return WebSocketResponse {
+            success: false,
+            message_id: job.message_id,
+            operation: expected_op,
+            data: None,
+            error: Some(ProcessError::InvalidRequest.to_string()),
+        };
+    }
 
-async fn process_message(message: CryptMessage, crypt_service: &CryptService) -> WebSocketResponse {
-    println!("İşlenen mesaj: {:?}", message);
-
-    let result = match message.operation.as_str() {
-        "encrypt" => encrypt_data(crypt_service, &message.data).await,
-        "decrypt" => decrypt_data(crypt_service, &message.data).await,
-        _ => Err(ProcessError::FormatError("Geçersiz operasyon".to_string())),
+    let Ok(context) = normalize_context(Some(&job.context)) else {
+        return WebSocketResponse {
+            success: false,
+            message_id: job.message_id,
+            operation: job.operation,
+            data: None,
+            error: Some(ProcessError::InvalidRequest.to_string()),
+        };
     };
 
-    let response = match result {
-        Ok(data) => WebSocketResponse {
+    let user_id = job.user_id.clone();
+    let payload = Zeroizing::new(job.payload);
+    let op = job.operation;
+
+    let result = tokio::task::spawn_blocking(move || match op {
+        CryptOperation::Encrypt => {
+            let envelope = crypt_service
+                .encrypt(payload.as_bytes(), &user_id, &context)
+                .map_err(|_| ProcessError::EncryptionFailed)?;
+            serde_json::to_string(&envelope).map_err(|_| ProcessError::EncryptionFailed)
+        }
+        CryptOperation::Decrypt => {
+            let envelope: EncryptedEnvelope =
+                serde_json::from_str(&payload).map_err(|_| ProcessError::DecryptionFailed)?;
+            let plaintext = crypt_service
+                .decrypt_utf8(&envelope, &user_id, &context)
+                .map_err(|_| ProcessError::DecryptionFailed)?;
+            Ok(plaintext.to_string())
+        }
+    })
+    .await;
+
+    match result {
+        Ok(Ok(data)) => WebSocketResponse {
             success: true,
-            message_id: message.id.clone(),
+            message_id: job.message_id,
+            operation: job.operation,
             data: Some(data),
             error: None,
         },
-        Err(err) => WebSocketResponse {
+        Ok(Err(err)) => WebSocketResponse {
             success: false,
-            message_id: message.id.clone(),
+            message_id: job.message_id,
+            operation: job.operation,
             data: None,
             error: Some(err.to_string()),
         },
-    };
-
-    println!("Dönüş mesajı: {:?}", response);
-    response
-}
-
-async fn encrypt_data(crypt_service: &CryptService, data: &str) -> Result<String, ProcessError> {
-    let encrypted = crypt_service.encrypt_data(data)
-        .map_err(|e| ProcessError::CryptError(e.to_string()))?;
-    
-    serde_json::to_string(&encrypted)
-        .map_err(|e| ProcessError::SerializationError(e.to_string()))
-}
-
-async fn decrypt_data(crypt_service: &CryptService, encrypted_str: &str) -> Result<String, ProcessError> {
-    let encrypted_data: EncryptedData = serde_json::from_str(encrypted_str)
-        .map_err(|e| ProcessError::SerializationError(e.to_string()))?;
-    
-    crypt_service.decrypt_data(&encrypted_data)
-        .map_err(|e| ProcessError::CryptError(e.to_string()))
-}
-
-const ENCRYPT_QUEUE: &str = "encrypt_queue";
-const DECRYPT_QUEUE: &str = "decrypt_queue";
-const RABBITMQ_URL: &str = "amqp://cryptuser:cryptpass@localhost:5672";
-
-#[derive(Clone)]
-struct WebSocketManager {
-    connections: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<String>>>>,
-    pending_messages: Arc<Mutex<Vec<String>>>,
-}
-
-impl WebSocketManager {
-    fn new() -> Self {
-        Self {
-            connections: Arc::new(Mutex::new(HashMap::new())),
-            pending_messages: Arc::new(Mutex::new(Vec::new())),
-        }
-    }
-
-    async fn add_connection(&self, id: String, tx: mpsc::UnboundedSender<String>) {
-        let mut connections = self.connections.lock().await;
-        connections.insert(id.clone(), tx.clone());
-        println!("Yeni WebSocket bağlantısı eklendi: {}", id);
-
-        let mut pending = self.pending_messages.lock().await;
-        for message in pending.iter() {
-            if let Err(e) = tx.send(message.clone()) {
-                println!("Bekleyen mesaj gönderilemedi: {}", e);
+        Err(join_err) => {
+            error!(message_id = %job.message_id, "Crypto worker task panicked: {join_err}");
+            WebSocketResponse {
+                success: false,
+                message_id: job.message_id,
+                operation: job.operation,
+                data: None,
+                error: Some(match job.operation {
+                    CryptOperation::Encrypt => ProcessError::EncryptionFailed.to_string(),
+                    CryptOperation::Decrypt => ProcessError::DecryptionFailed.to_string(),
+                }),
             }
         }
-        pending.clear();
     }
+}
 
-    async fn broadcast_message(&self, message: String) -> bool {
-        let mut retry_count = 0;
-        let max_retries = 3;
+async fn run_topic_consumer(
+    client: IggyClient,
+    consumer_name: &'static str,
+    stream_name: String,
+    topic_name: String,
+    expected_op: CryptOperation,
+    crypt_service: Arc<CryptService>,
+    ws_manager: WebSocketManager,
+) -> Result<(), String> {
+    let mut consumer = client
+        .consumer(consumer_name, &stream_name, &topic_name)
+        .map_err(|e| format!("Consumer builder failed for {topic_name}: {e}"))?
+        .partitions([0])
+        .poll_options(PollOptions {
+            commit: CommitPolicy::Auto(AutoCommit {
+                interval: Some(NonZeroIggyDuration::ONE_SECOND),
+                every: Some(CommitEvery::Message),
+                after: CommitAfter::Processing,
+            }),
+            ..PollOptions::wait(IggyDuration::ONE_SECOND)
+        })
+        .polling_strategy(PollingStrategy::next())
+        .init_retries(60, NonZeroIggyDuration::ONE_SECOND)
+        .build();
 
-        while retry_count < max_retries {
-            let mut connections = self.connections.lock().await;
-            
-            if connections.is_empty() {
-                println!("Aktif bağlantı yok, bekleniyor... ({}/{})", retry_count + 1, max_retries);
-                drop(connections);
-                tokio::time::sleep(Duration::from_secs(1)).await;
-                retry_count += 1;
+    consumer
+        .init()
+        .await
+        .map_err(|e| format!("Consumer init failed for {topic_name}: {e}"))?;
+
+    info!(topic = %topic_name, consumer = %consumer_name, "Apache Iggy consumer started");
+
+    while let Some(item) = consumer.next().await {
+        let received = match item {
+            Ok(msg) => msg,
+            Err(err) => {
+                warn!(topic = %topic_name, "Iggy consumer read warning: {err}");
                 continue;
             }
+        };
 
-            let mut success = false;
-            connections.retain(|id, tx| {
-                match tx.send(message.clone()) {
-                    Ok(_) => {
-                        println!("Mesaj gönderildi: {}", id);
-                        success = true;
-                        true
-                    },
-                    Err(_) => {
-                        println!("Kapalı bağlantı siliniyor: {}", id);
-                        false
-                    }
-                }
-            });
-
-            if success {
-                return true;
+        let raw_payload = Zeroizing::new(received.message.payload.to_vec());
+        let job: CryptJobMessage = match serde_json::from_slice(&raw_payload) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                warn!(
+                    topic = %topic_name,
+                    offset = received.checkpoint().offset(),
+                    "Skipping malformed CryptJobMessage JSON: {err}"
+                );
+                continue;
             }
+        };
 
-            drop(connections);
-            tokio::time::sleep(Duration::from_secs(1)).await;
-            retry_count += 1;
+        let message_id = job.message_id.clone();
+        let user_id = job.user_id.clone();
+        let session_id = job.session_id.clone();
+
+        let response = process_job(job, expected_op, Arc::clone(&crypt_service)).await;
+        let success = response.success;
+
+        if let Ok(json_payload) = serde_json::to_string(&response) {
+            let delivered = ws_manager
+                .deliver_to_session(&user_id, &session_id, json_payload)
+                .await;
+            info!(
+                message_id = %message_id,
+                user_id = %user_id,
+                success,
+                delivered,
+                "Processed crypto job"
+            );
         }
-
-        let mut pending = self.pending_messages.lock().await;
-        pending.push(message);
-        println!("Mesaj bekleme kuyruğuna alındı");
-        false
     }
 
-    async fn remove_connection(&self, id: &str) {
-        let mut connections = self.connections.lock().await;
-        if connections.remove(id).is_some() {
-            println!("WebSocket bağlantısı silindi: {}", id);
-        }
-    }
-}
-
-#[get("/ws")]
-async fn websocket(
-    req: HttpRequest,
-    body: web::Payload,
-    manager: web::Data<Arc<WebSocketManager>>,
-) -> Result<HttpResponse, Error> {
-    let id = Uuid::new_v4().to_string();
-    let (response, mut session, mut msg_stream) = actix_ws::handle(&req, body)?;
-
-    let (tx, mut rx) = mpsc::unbounded_channel();
-    manager.add_connection(id.clone(), tx).await;
-
-    println!("WebSocket bağlantısı başlatıldı: {}", id);
-
-    actix_web::rt::spawn(async move {
-        let mut ping_timer = tokio::time::interval(Duration::from_secs(5));
-
-        loop {
-            tokio::select! {
-                Some(msg) = msg_stream.next() => {
-                    match msg {
-                        Ok(WsMessage::Ping(bytes)) => {
-                            if let Err(e) = session.pong(&bytes).await {
-                                println!("Ping yanıtı gönderilemedi: {}", e);
-                                break;
-                            }
-                        }
-                        Ok(WsMessage::Close(_)) => {
-                            println!("WebSocket kapanış isteği alındı: {}", id);
-                            break;
-                        }
-                        Err(e) => {
-                            println!("WebSocket hata: {}", e);
-                            break;
-                        }
-                        _ => {}
-                    }
-                }
-                Some(msg) = rx.recv() => {
-                    if let Err(e) = session.text(msg).await {
-                        println!("Mesaj gönderilemedi: {}", e);
-                        break;
-                    }
-                }
-                _ = ping_timer.tick() => {
-                    if let Err(e) = session.ping(b"").await {
-                        println!("Ping gönderilemedi: {}", e);
-                        break;
-                    }
-                }
-            }
-        }
-
-        println!("WebSocket bağlantısı kapandı: {}", id);
-        manager.remove_connection(&id).await;
-    });
-
-    Ok(response)
-}
-
-async fn handle_encrypt_messages(
-    mut consumer: lapin::Consumer,
-    crypt_service: Arc<CryptService>,
-    manager: Arc<WebSocketManager>,
-) {
-    while let Some(delivery) = consumer.next().await {
-        if let Ok(delivery) = delivery {
-            if let Ok(message) = serde_json::from_slice::<CryptMessage>(&delivery.data) {
-                let response = process_message(message.clone(), &crypt_service).await;
-                if let Ok(response_json) = serde_json::to_string(&response) {
-                    println!("WebSocket üzerinden gönderiliyor: {}", response_json);
-                    
-                    let mut retry_count = 0;
-                    let max_retries = 3;
-                    let mut success = false;
-
-                    while retry_count < max_retries && !success {
-                        success = manager.broadcast_message(response_json.clone()).await;
-                        if !success {
-                            retry_count += 1;
-                            if retry_count < max_retries {
-                                println!("Yeniden deneniyor ({}/{})", retry_count, max_retries);
-                                tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;
-                            }
-                        }
-                    }
-                }
-                let _ = delivery.ack(BasicAckOptions::default()).await;
-            }
-        }
-    }
-}
-
-async fn handle_decrypt_messages(
-    mut consumer: lapin::Consumer,
-    crypt_service: Arc<CryptService>,
-    manager: Arc<WebSocketManager>,
-) {
-    while let Some(delivery) = consumer.next().await {
-        if let Ok(delivery) = delivery {
-            if let Ok(message) = serde_json::from_slice::<CryptMessage>(&delivery.data) {
-                let response = process_message(message.clone(), &crypt_service).await;
-                if let Ok(response_json) = serde_json::to_string(&response) {
-                    println!("WebSocket üzerinden gönderiliyor: {}", response_json);
-                    let mut retry_count = 0;
-                    let max_retries = 3;
-                    let mut success = false;
-
-                    while retry_count < max_retries && !success {
-                        success = manager.broadcast_message(response_json.clone()).await;
-                        if !success {
-                            retry_count += 1;
-                            if retry_count < max_retries {
-                                println!("Yeniden deneniyor ({}/{})", retry_count, max_retries);
-                                tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;
-                            }
-                        }
-                    }
-                }
-                let _ = delivery.ack(BasicAckOptions::default()).await;
-            }
-        }
-    }
+    Err(format!("Iggy consumer stream ended unexpectedly for {topic_name}"))
 }
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let ws_manager = Arc::new(WebSocketManager::new());
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .init();
+
+    let verifier = JwtVerifier::from_env().unwrap_or_else(|e| {
+        error!("Fail-closed JWT verifier config error: {e}");
+        std::process::exit(1);
+    });
+    let iggy_cfg = IggyConfig::from_env().unwrap_or_else(|e| {
+        error!("Fail-closed Apache Iggy config error: {e}");
+        std::process::exit(1);
+    });
+    let origins = OriginAllowlist::from_env().unwrap_or_else(|e| {
+        error!("Fail-closed OriginAllowlist config error: {e}");
+        std::process::exit(1);
+    });
+
+    let keystore_path = env::var("CRYPT_KEYSTORE_PATH").unwrap_or_else(|_| {
+        error!("Missing required CRYPT_KEYSTORE_PATH env var");
+        std::process::exit(1);
+    });
+    let keystore = KeyStore::load_from_file(Path::new(&keystore_path)).unwrap_or_else(|e| {
+        error!("Failed to load keystore: {e}");
+        std::process::exit(1);
+    });
+    let crypt_service = Arc::new(CryptService::new(keystore));
+
+    let bind_addr = env::var("CRYPT_PROCESSOR_BIND")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "127.0.0.1:8083".to_string());
+
+    let ws_manager = WebSocketManager::new();
     let ws_manager_data = web::Data::new(ws_manager.clone());
+    let verifier_data = web::Data::new(verifier);
+    let origins_data = web::Data::new(origins);
 
-    // WebSocket sunucusu
-    let websocket_task = HttpServer::new(move || {
-        let cors = Cors::default()
-            .allow_any_origin()
-            .allow_any_method()
-            .allow_any_header()
-            .supports_credentials();
+    let encrypt_iggy_client =
+        IggyClient::builder_from_connection_string(iggy_cfg.connection_string.as_str())?
+            .build()?;
+    encrypt_iggy_client.connect().await?;
 
+    let decrypt_iggy_client =
+        IggyClient::builder_from_connection_string(iggy_cfg.connection_string.as_str())?
+            .build()?;
+    decrypt_iggy_client.connect().await?;
+
+    let server = HttpServer::new(move || {
         App::new()
-            .wrap(cors)
             .app_data(ws_manager_data.clone())
+            .app_data(verifier_data.clone())
+            .app_data(origins_data.clone())
             .service(websocket)
+            .service(health)
     })
-    .bind("127.0.0.1:8083")?
+    .bind(&bind_addr)?
     .run();
 
-    // RabbitMQ bağlantısı ve consumer'lar
-    let conn = Connection::connect(RABBITMQ_URL, ConnectionProperties::default())
-        .await?;
-    
-    let channel = conn.create_channel().await?;
-    let crypt_service = Arc::new(CryptService::new());
+    info!(bind = %bind_addr, stream = %iggy_cfg.stream_name, "Starting crypt-processor");
 
-    let encrypt_consumer = channel.basic_consume(
-        ENCRYPT_QUEUE,
-        "encrypt_consumer",
-        BasicConsumeOptions::default(),
-        FieldTable::default(),
-    ).await?;
-
-    let decrypt_consumer = channel.basic_consume(
-        DECRYPT_QUEUE,
-        "decrypt_consumer",
-        BasicConsumeOptions::default(),
-        FieldTable::default(),
-    ).await?;
-
-    println!("RabbitMQ consumers başlatıldı");
-
-    // Consumer task'ları başlat
-    let crypt_service_clone = crypt_service.clone();
-    let encrypt_handle = tokio::spawn(handle_encrypt_messages(
-        encrypt_consumer,
-        crypt_service_clone,
-        ws_manager.clone(),
-    ));
-    
-    let crypt_service_clone = crypt_service.clone();
-    let decrypt_handle = tokio::spawn(handle_decrypt_messages(
-        decrypt_consumer,
-        crypt_service_clone,
+    let mut encrypt_handle = tokio::spawn(run_topic_consumer(
+        encrypt_iggy_client,
+        "crypt-processor-encrypt",
+        iggy_cfg.stream_name.clone(),
+        iggy_cfg.encrypt_topic.clone(),
+        CryptOperation::Encrypt,
+        Arc::clone(&crypt_service),
         ws_manager.clone(),
     ));
 
-    // WebSocket sunucusunu bekle
-    websocket_task.await?;
+    let mut decrypt_handle = tokio::spawn(run_topic_consumer(
+        decrypt_iggy_client,
+        "crypt-processor-decrypt",
+        iggy_cfg.stream_name.clone(),
+        iggy_cfg.decrypt_topic.clone(),
+        CryptOperation::Decrypt,
+        Arc::clone(&crypt_service),
+        ws_manager.clone(),
+    ));
+
+    tokio::select! {
+        res = server => {
+            res?;
+        }
+        res = &mut encrypt_handle => {
+            match res {
+                Ok(Err(e)) => return Err(e.into()),
+                Err(e) => return Err(format!("Encrypt consumer task aborted: {e}").into()),
+                Ok(Ok(())) => return Err("Encrypt consumer exited unexpectedly".into()),
+            }
+        }
+        res = &mut decrypt_handle => {
+            match res {
+                Ok(Err(e)) => return Err(e.into()),
+                Err(e) => return Err(format!("Decrypt consumer task aborted: {e}").into()),
+                Ok(Ok(())) => return Err("Decrypt consumer exited unexpectedly".into()),
+            }
+        }
+    }
 
     Ok(())
 }

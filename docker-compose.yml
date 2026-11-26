@@ -1,0 +1,18 @@
+services:
+  iggy:
+    image: apache/iggy:latest
+    container_name: crypt-app-iggy
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8090:8090"
+      - "127.0.0.1:3000:3000"
+    environment:
+      IGGY_ROOT_USERNAME: ${IGGY_ROOT_USERNAME:-iggy}
+      IGGY_ROOT_PASSWORD: ${IGGY_ROOT_PASSWORD:-iggy}
+      IGGY_TCP_ADDRESS: 0.0.0.0:8090
+      IGGY_HTTP_ADDRESS: 0.0.0.0:3000
+    volumes:
+      - iggy_data:/local_data
+
+volumes:
+  iggy_data:

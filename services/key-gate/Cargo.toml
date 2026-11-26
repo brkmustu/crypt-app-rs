@@ -1,13 +1,19 @@
 [package]
 name = "key-gate"
-version = "0.1.0"
-edition = "2021"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
 
 [dependencies]
-actix-web = "4.4"
-actix-cors = "0.7.0"
-backend = { path = "../../backend" }
-serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
-jsonwebtoken = "9.3.0"
-chrono = "0.4"
+actix-web.workspace = true
+argon2.workspace = true
+backend.workspace = true
+getrandom.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+shared-auth = { workspace = true, features = ["actix"] }
+shared-protocol.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+zeroize.workspace = true
