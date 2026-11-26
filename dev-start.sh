@@ -9,20 +9,30 @@ NC='\033[0m'
 PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SECRETS_DIR="$PROJECT_ROOT/.dev-secrets"
 PID_DIR="$SECRETS_DIR/pids"
+NGINX_STARTED=0
 mkdir -p "$PID_DIR"
 chmod 700 "$SECRETS_DIR" "$PID_DIR"
+
+kill_pid_file() {
+    local pid_file=$1
+    if [ -f "$pid_file" ]; then
+        local pid
+        pid=$(tr -d '[:space:]' < "$pid_file" || true)
+        if [[ "$pid" =~ ^[0-9]+$ ]]; then
+            kill "$pid" 2>/dev/null || true
+        fi
+        rm -f "$pid_file"
+    fi
+}
 
 cleanup() {
     echo -e "\n${BLUE}Servisler durduruluyor...${NC}"
     for pid_file in "$PID_DIR"/*.pid; do
-        if [ -f "$pid_file" ]; then
-            pid=$(cat "$pid_file" || true)
-            if [ -n "${pid:-}" ]; then
-                kill "$pid" 2>/dev/null || true
-            fi
-            rm -f "$pid_file"
-        fi
+        kill_pid_file "$pid_file"
     done
+    if [ "$NGINX_STARTED" -eq 1 ] && command -v nginx >/dev/null 2>&1; then
+        sudo nginx -c "$PROJECT_ROOT/nginx/nginx.conf" -s quit 2>/dev/null || true
+    fi
     exit 0
 }
 trap cleanup INT TERM
@@ -36,13 +46,7 @@ done
 
 # Eski süreçleri güvenli yerel PID dizininden temizle
 for pid_file in "$PID_DIR"/*.pid; do
-    if [ -f "$pid_file" ]; then
-        old_pid=$(cat "$pid_file" || true)
-        if [ -n "${old_pid:-}" ]; then
-            kill "$old_pid" 2>/dev/null || true
-        fi
-        rm -f "$pid_file"
-    fi
+    kill_pid_file "$pid_file"
 done
 
 # .env varsa yükle
@@ -59,7 +63,9 @@ cargo run --locked -p key-gate -- --init-dev-secrets "$SECRETS_DIR"
 
 export JWT_ED25519_PRIVATE_KEY_PATH="${JWT_ED25519_PRIVATE_KEY_PATH:-$SECRETS_DIR/jwt_ed25519_private.pem}"
 export JWT_ED25519_PUBLIC_KEY_PATH="${JWT_ED25519_PUBLIC_KEY_PATH:-$SECRETS_DIR/jwt_ed25519_public.pem}"
+export JWT_REVOCATION_FILE="${JWT_REVOCATION_FILE:-$SECRETS_DIR/revoked_jti.txt}"
 export AUTH_USERS_FILE="${AUTH_USERS_FILE:-$SECRETS_DIR/users.json}"
+export ARGON2_MAX_CONCURRENCY="${ARGON2_MAX_CONCURRENCY:-4}"
 export CRYPT_KEYSTORE_PATH="${CRYPT_KEYSTORE_PATH:-$SECRETS_DIR/keystore.json}"
 export IGGY_CONNECTION_STRING="${IGGY_CONNECTION_STRING:-iggy+tcp://iggy:iggy@127.0.0.1:8090?reconnection_retries=unlimited&reconnection_interval=1s}"
 export ALLOWED_ORIGINS="${ALLOWED_ORIGINS:-http://localhost,http://localhost:5173}"
@@ -71,7 +77,7 @@ if ! nc -z 127.0.0.1 8090 2>/dev/null; then
     if command -v docker >/dev/null 2>&1; then
         echo -e "${BLUE}Apache Iggy (127.0.0.1:8090) başlatılıyor...${NC}"
         docker compose -f "$PROJECT_ROOT/docker-compose.yml" up -d iggy
-        for i in $(seq 1 30); do
+        for _ in $(seq 1 30); do
             if nc -z 127.0.0.1 8090 2>/dev/null; then
                 break
             fi
@@ -121,13 +127,14 @@ wait_health "http://127.0.0.1:8081/health" "crypt-gate"
 wait_health "http://127.0.0.1:8083/health" "crypt-processor"
 
 echo -e "${BLUE}SvelteKit frontend başlatılıyor...${NC}"
-(cd "$PROJECT_ROOT/frontend" && pnpm install --frozen-lockfile && pnpm dev) &
+(cd "$PROJECT_ROOT/frontend" && pnpm install --frozen-lockfile && exec pnpm dev) &
 echo $! > "$PID_DIR/frontend.pid"
 
 if command -v nginx >/dev/null 2>&1; then
     echo -e "${BLUE}Nginx konfigürasyonu doğrulanıyor...${NC}"
     sudo nginx -t -c "$PROJECT_ROOT/nginx/nginx.conf"
-    sudo nginx -s reload 2>/dev/null || sudo nginx -c "$PROJECT_ROOT/nginx/nginx.conf"
+    sudo nginx -c "$PROJECT_ROOT/nginx/nginx.conf" -s reload 2>/dev/null || sudo nginx -c "$PROJECT_ROOT/nginx/nginx.conf"
+    NGINX_STARTED=1
 fi
 
 echo -e "${GREEN}Tüm servisler çalışıyor:${NC}"

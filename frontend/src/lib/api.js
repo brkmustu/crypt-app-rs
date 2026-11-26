@@ -25,10 +25,14 @@ export async function login(username, password) {
 }
 
 export async function logout() {
-  await fetch(`${getApiBase()}/api/auth/logout`, {
+  const response = await fetch(`${getApiBase()}/api/auth/logout`, {
     method: 'POST',
     credentials: 'include'
   });
+
+  if (!response.ok && response.status !== 401) {
+    throw new Error(await parseError(response, 'Çıkış yapılamadı'));
+  }
 }
 
 export async function fetchMe() {

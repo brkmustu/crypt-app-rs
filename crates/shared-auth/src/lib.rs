@@ -1,6 +1,9 @@
+use std::collections::HashMap;
 use std::env;
 use std::fs;
-use std::path::Path;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use ed25519_dalek::SigningKey;
 use ed25519_dalek::pkcs8::spki::der::pem::LineEnding;
@@ -17,6 +20,8 @@ use zeroize::Zeroizing;
 pub const DEFAULT_JWT_ISSUER: &str = "crypt-app-key-gate";
 pub const DEFAULT_JWT_AUDIENCE: &str = "crypt-app-services";
 pub const DEFAULT_JWT_TTL_SECS: i64 = 3600;
+const MIN_JWT_TTL_SECS: i64 = 60;
+const MAX_JWT_TTL_SECS: i64 = 86_400;
 
 #[derive(Debug, Error)]
 pub enum AuthError {
@@ -39,6 +44,167 @@ pub struct Claims {
     pub iat: i64,
     pub nbf: i64,
     pub exp: i64,
+}
+
+/// Shared `jti` revocation denylist with optional atomic file persistence across services.
+#[derive(Clone, Default)]
+pub struct RevocationStore {
+    entries: Arc<Mutex<HashMap<String, i64>>>,
+    backing_path: Option<PathBuf>,
+}
+
+impl std::fmt::Debug for RevocationStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RevocationStore")
+            .field("has_backing_path", &self.backing_path.is_some())
+            .finish()
+    }
+}
+
+impl RevocationStore {
+    pub fn in_memory() -> Self {
+        Self::default()
+    }
+
+    pub fn from_file(path: impl Into<PathBuf>) -> Result<Self, AuthError> {
+        let path = path.into();
+        let entries = load_revocations_file(&path)?;
+        Ok(Self {
+            entries: Arc::new(Mutex::new(entries)),
+            backing_path: Some(path),
+        })
+    }
+
+    pub fn from_env_optional() -> Result<Option<Self>, AuthError> {
+        match env_non_empty("JWT_REVOCATION_FILE") {
+            Some(path) => Ok(Some(Self::from_file(path)?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn revoke(&self, jti: &str, exp: i64) -> Result<(), AuthError> {
+        let jti = jti.trim();
+        if jti.is_empty() || jti.contains('\n') || jti.contains(' ') {
+            return Err(AuthError::InvalidToken);
+        }
+
+        let now = chrono::Utc::now().timestamp();
+        let mut guard = self
+            .entries
+            .lock()
+            .map_err(|_| AuthError::ConfigError("Revocation lock poisoned".to_string()))?;
+
+        if let Some(path) = &self.backing_path {
+            *guard = load_revocations_file(path)?;
+        }
+
+        guard.retain(|_, &mut entry_exp| entry_exp >= now);
+        guard.insert(jti.to_string(), exp);
+
+        if let Some(path) = &self.backing_path {
+            save_revocations_file(path, &guard)?;
+        }
+
+        Ok(())
+    }
+
+    pub fn is_revoked(&self, jti: &str) -> bool {
+        let now = chrono::Utc::now().timestamp();
+        let Ok(mut guard) = self.entries.lock() else {
+            return true;
+        };
+
+        if let Some(path) = &self.backing_path {
+            if let Ok(loaded) = load_revocations_file(path) {
+                *guard = loaded;
+            }
+        }
+
+        guard.retain(|_, &mut exp| exp >= now);
+        guard.get(jti).is_some_and(|&exp| exp >= now)
+    }
+}
+
+fn load_revocations_file(path: &Path) -> Result<HashMap<String, i64>, AuthError> {
+    if !path.exists() {
+        return Ok(HashMap::new());
+    }
+    let raw = fs::read_to_string(path)
+        .map_err(|e| AuthError::ConfigError(format!("Failed to read revocation file: {e}")))?;
+    let now = chrono::Utc::now().timestamp();
+    let mut map = HashMap::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some((jti, exp_str)) = trimmed.split_once(' ') {
+            if let Ok(exp) = exp_str.trim().parse::<i64>() {
+                if exp >= now && !jti.trim().is_empty() {
+                    map.insert(jti.trim().to_string(), exp);
+                }
+            }
+        }
+    }
+    Ok(map)
+}
+
+fn save_revocations_file(path: &Path, entries: &HashMap<String, i64>) -> Result<(), AuthError> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|e| AuthError::ConfigError(format!("Failed to create dir: {e}")))?;
+        }
+    }
+
+    let mut content = String::new();
+    for (jti, exp) in entries {
+        content.push_str(jti);
+        content.push(' ');
+        content.push_str(&exp.to_string());
+        content.push('\n');
+    }
+
+    let mut rnd = [0u8; 8];
+    getrandom::fill(&mut rnd)
+        .map_err(|e| AuthError::ConfigError(format!("CSPRNG error: {e}")))?;
+    let mut hex = String::with_capacity(16);
+    for b in rnd {
+        hex.push_str(&format!("{b:02x}"));
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("revoked_jti.txt");
+    let tmp_path = path.with_file_name(format!(".{file_name}.{hex}.tmp"));
+
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+
+    let mut f = opts
+        .open(&tmp_path)
+        .map_err(|e| AuthError::ConfigError(format!("Failed to create revocation temp: {e}")))?;
+    if let Err(e) = f.write_all(content.as_bytes()).and_then(|_| f.sync_all()) {
+        drop(f);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(AuthError::ConfigError(format!(
+            "Failed to write revocation file: {e}"
+        )));
+    }
+    drop(f);
+
+    if let Err(e) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(AuthError::ConfigError(format!(
+            "Failed to finalize revocation file: {e}"
+        )));
+    }
+    Ok(())
 }
 
 #[derive(Clone)]
@@ -66,8 +232,10 @@ impl JwtIssuer {
         audience: impl Into<String>,
         ttl_secs: i64,
     ) -> Result<Self, AuthError> {
-        if ttl_secs <= 0 {
-            return Err(AuthError::ConfigError("JWT TTL must be positive".to_string()));
+        if !(MIN_JWT_TTL_SECS..=MAX_JWT_TTL_SECS).contains(&ttl_secs) {
+            return Err(AuthError::ConfigError(format!(
+                "JWT TTL must be between {MIN_JWT_TTL_SECS} and {MAX_JWT_TTL_SECS} seconds"
+            )));
         }
         let encoding_key = EncodingKey::from_ed_pem(private_key_pem)
             .map_err(|e| AuthError::ConfigError(format!("Invalid Ed25519 private PEM: {e}")))?;
@@ -87,11 +255,13 @@ impl JwtIssuer {
         let issuer = env_non_empty("JWT_ISSUER").unwrap_or_else(|| DEFAULT_JWT_ISSUER.to_string());
         let audience =
             env_non_empty("JWT_AUDIENCE").unwrap_or_else(|| DEFAULT_JWT_AUDIENCE.to_string());
-        let ttl_secs = env::var("JWT_TTL_SECS")
-            .ok()
-            .and_then(|v| v.parse::<i64>().ok())
-            .filter(|v| *v > 0)
-            .unwrap_or(DEFAULT_JWT_TTL_SECS);
+        let ttl_secs = match env_non_empty("JWT_TTL_SECS") {
+            Some(raw) => raw
+                .trim()
+                .parse::<i64>()
+                .map_err(|_| AuthError::ConfigError("Invalid JWT_TTL_SECS integer".to_string()))?,
+            None => DEFAULT_JWT_TTL_SECS,
+        };
 
         Self::from_pem(pem.as_bytes(), issuer, audience, ttl_secs)
     }
@@ -108,6 +278,9 @@ impl JwtIssuer {
         }
 
         let now = chrono::Utc::now().timestamp();
+        let exp = now
+            .checked_add(self.ttl_secs)
+            .ok_or(AuthError::SigningError)?;
         let claims = Claims {
             sub: subject.to_string(),
             iss: self.issuer.clone(),
@@ -115,7 +288,7 @@ impl JwtIssuer {
             jti: Uuid::new_v4().to_string(),
             iat: now,
             nbf: now,
-            exp: now + self.ttl_secs,
+            exp,
         };
 
         let header = Header::new(Algorithm::EdDSA);
@@ -129,12 +302,14 @@ impl JwtIssuer {
 pub struct JwtVerifier {
     decoding_key: DecodingKey,
     validation: Validation,
+    revocations: Option<RevocationStore>,
 }
 
 impl std::fmt::Debug for JwtVerifier {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("JwtVerifier")
             .field("algorithms", &self.validation.algorithms)
+            .field("has_revocations", &self.revocations.is_some())
             .finish()
     }
 }
@@ -159,7 +334,13 @@ impl JwtVerifier {
         Ok(Self {
             decoding_key,
             validation,
+            revocations: None,
         })
+    }
+
+    pub fn with_revocations(mut self, revocations: RevocationStore) -> Self {
+        self.revocations = Some(revocations);
+        self
     }
 
     pub fn from_env() -> Result<Self, AuthError> {
@@ -170,7 +351,11 @@ impl JwtVerifier {
         let issuer = env_non_empty("JWT_ISSUER").unwrap_or_else(|| DEFAULT_JWT_ISSUER.to_string());
         let audience =
             env_non_empty("JWT_AUDIENCE").unwrap_or_else(|| DEFAULT_JWT_AUDIENCE.to_string());
-        Self::from_pem(pem.as_bytes(), &issuer, &audience)
+        let mut verifier = Self::from_pem(pem.as_bytes(), &issuer, &audience)?;
+        if let Some(store) = RevocationStore::from_env_optional()? {
+            verifier = verifier.with_revocations(store);
+        }
+        Ok(verifier)
     }
 
     pub fn verify(&self, token: &str) -> Result<Claims, AuthError> {
@@ -184,6 +369,12 @@ impl JwtVerifier {
 
         if data.claims.sub.trim().is_empty() || data.claims.jti.trim().is_empty() {
             return Err(AuthError::InvalidToken);
+        }
+
+        if let Some(store) = &self.revocations {
+            if store.is_revoked(&data.claims.jti) {
+                return Err(AuthError::InvalidToken);
+            }
         }
 
         Ok(data.claims)
@@ -205,17 +396,22 @@ pub fn generate_ed25519_keypair_pem() -> Result<(Zeroizing<String>, String), Aut
     Ok((Zeroizing::new(private_pem.to_string()), public_pem))
 }
 
-/// Extract JWT from `Authorization: Bearer <token>` or `crypt_session` cookie.
+/// Extract JWT from `Authorization: Bearer <token>` or `crypt_session` cookie (UTF-8 boundary safe).
 pub fn extract_token_from_headers(
     auth_header: Option<&str>,
     cookie_header: Option<&str>,
 ) -> Option<String> {
     if let Some(auth) = auth_header {
         let trimmed = auth.trim();
-        if trimmed.len() > 7 && trimmed[..7].eq_ignore_ascii_case("bearer ") {
-            let token = trimmed[7..].trim();
-            if !token.is_empty() {
-                return Some(token.to_string());
+        if trimmed
+            .get(..7)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("bearer "))
+        {
+            if let Some(rest) = trimmed.get(7..) {
+                let token = rest.trim();
+                if !token.is_empty() {
+                    return Some(token.to_string());
+                }
             }
         }
     }
@@ -357,6 +553,30 @@ mod tests {
     }
 
     #[test]
+    fn rejects_revoked_jti_after_logout() {
+        let (priv_pem, pub_pem) = generate_ed25519_keypair_pem().unwrap();
+        let issuer = JwtIssuer::from_pem(priv_pem.as_bytes(), "iss-a", "aud-a", 300).unwrap();
+        let rev_path = std::env::temp_dir().join(format!(
+            "crypt-app-rev-{}.txt",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&rev_path);
+
+        let revocations = RevocationStore::from_file(&rev_path).unwrap();
+        let verifier = JwtVerifier::from_pem(pub_pem.as_bytes(), "iss-a", "aud-a")
+            .unwrap()
+            .with_revocations(revocations.clone());
+
+        let (token, claims) = issuer.issue("alice").unwrap();
+        assert!(verifier.verify(&token).is_ok());
+
+        revocations.revoke(&claims.jti, claims.exp).unwrap();
+        assert!(matches!(verifier.verify(&token), Err(AuthError::InvalidToken)));
+
+        let _ = fs::remove_file(&rev_path);
+    }
+
+    #[test]
     fn rejects_wrong_issuer_audience_expired_and_hs256_confusion() {
         let (priv_pem, pub_pem) = generate_ed25519_keypair_pem().unwrap();
         let issuer = JwtIssuer::from_pem(priv_pem.as_bytes(), "iss-a", "aud-a", 300).unwrap();
@@ -376,7 +596,6 @@ mod tests {
             Err(AuthError::InvalidToken)
         ));
 
-        // Tamper signature
         let mut tampered = token.to_string();
         let last = tampered.pop().unwrap();
         tampered.push(if last == 'A' { 'B' } else { 'A' });
@@ -385,7 +604,6 @@ mod tests {
             Err(AuthError::InvalidToken)
         ));
 
-        // Algorithm confusion attempt: HS256 signed with public key bytes
         let now = chrono::Utc::now().timestamp();
         let forged_claims = Claims {
             sub: "admin".to_string(),
@@ -409,7 +627,7 @@ mod tests {
     }
 
     #[test]
-    fn extracts_bearer_or_cookie_token() {
+    fn extracts_bearer_or_cookie_token_and_handles_utf8_safely() {
         assert_eq!(
             extract_token_from_headers(Some("Bearer abc.def.ghi"), None),
             Some("abc.def.ghi".to_string())
@@ -422,6 +640,7 @@ mod tests {
             extract_token_from_headers(Some("Bearer header_tok"), Some("crypt_session=cookie_tok")),
             Some("header_tok".to_string())
         );
+        assert_eq!(extract_token_from_headers(Some("aaaaaa€token"), None), None);
         assert_eq!(extract_token_from_headers(None, None), None);
     }
 }

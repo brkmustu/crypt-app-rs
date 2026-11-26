@@ -1,12 +1,14 @@
 import { getWsUrl } from './config.js';
 
-export function createCryptSocket(onStatusChange) {
+export function createCryptSocket(onStatusChange, onAuthFailure) {
   let ws = null;
   let intentionalClose = false;
+  let openedOnce = false;
   let reconnectTimer = null;
   let attempt = 0;
   const maxAttempts = 5;
   const callbacks = new Map();
+  const earlyMessages = new Map();
 
   const setStatus = (status) => {
     if (onStatusChange) {
@@ -20,6 +22,7 @@ export function createCryptSocket(onStatusChange) {
     }
 
     intentionalClose = false;
+    openedOnce = false;
     setStatus('connecting');
 
     try {
@@ -27,6 +30,7 @@ export function createCryptSocket(onStatusChange) {
       ws = socket;
 
       socket.onopen = () => {
+        openedOnce = true;
         attempt = 0;
         setStatus('connected');
       };
@@ -38,6 +42,13 @@ export function createCryptSocket(onStatusChange) {
           if (pending) {
             callbacks.delete(msg.message_id);
             pending(msg);
+          } else if (msg.message_id) {
+            if (earlyMessages.size >= 32) {
+              const oldestKey = earlyMessages.keys().next().value;
+              earlyMessages.delete(oldestKey);
+            }
+            const timer = setTimeout(() => earlyMessages.delete(msg.message_id), 10000);
+            earlyMessages.set(msg.message_id, { msg, timer });
           }
         } catch {
           // Ignore non-JSON frames
@@ -48,11 +59,20 @@ export function createCryptSocket(onStatusChange) {
         setStatus('error');
       };
 
-      socket.onclose = (event) => {
+      socket.onclose = async (event) => {
         ws = null;
         if (intentionalClose || event.code === 1008 || event.code === 4001 || event.code === 4003) {
           setStatus('disconnected');
           return;
+        }
+
+        // Code 1006 prior to any open event often indicates HTTP 401/403 handshake rejection.
+        if (event.code === 1006 && !openedOnce && onAuthFailure) {
+          const shouldStop = await onAuthFailure();
+          if (shouldStop) {
+            setStatus('disconnected');
+            return;
+          }
         }
 
         if (attempt < maxAttempts) {
@@ -91,6 +111,16 @@ export function createCryptSocket(onStatusChange) {
   };
 
   const waitForMessage = (messageId, timeoutMs = 30000) => {
+    const buffered = earlyMessages.get(messageId);
+    if (buffered) {
+      clearTimeout(buffered.timer);
+      earlyMessages.delete(messageId);
+      if (!buffered.msg.success || buffered.msg.error) {
+        return Promise.reject(new Error(buffered.msg.error || 'İşlem başarısız'));
+      }
+      return Promise.resolve(buffered.msg.data ?? '');
+    }
+
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         callbacks.delete(messageId);
@@ -118,6 +148,10 @@ export function createCryptSocket(onStatusChange) {
       cb({ success: false, error: 'Bağlantı kapatıldı' });
     }
     callbacks.clear();
+    for (const [, entry] of earlyMessages) {
+      clearTimeout(entry.timer);
+    }
+    earlyMessages.clear();
     if (ws) {
       ws.close();
       ws = null;

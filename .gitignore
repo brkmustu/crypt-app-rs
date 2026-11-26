@@ -3,5 +3,7 @@
 /security-audit-skill
 /.dev-secrets/
 /.env
+/frontend/.env*
+!/frontend/.env.example
 /frontend/.svelte-kit/
 /frontend/build/

@@ -13,9 +13,23 @@
   let outputMessage = $state('');
   let loading = $state(false);
 
-  const socket = createCryptSocket((status) => {
-    wsStatus = status;
-  });
+  const socket = createCryptSocket(
+    (status) => {
+      wsStatus = status;
+    },
+    async () => {
+      try {
+        const me = await fetchMe();
+        if (!me) {
+          await goto('/login');
+          return true;
+        }
+      } catch {
+        // Keep retry behavior for transient network issues
+      }
+      return false;
+    }
+  );
 
   onMount(async () => {
     try {

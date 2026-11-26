@@ -4,6 +4,7 @@ use std::fs;
 use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use actix_web::cookie::{Cookie, SameSite, time::Duration as CookieDuration};
 use actix_web::{App, HttpResponse, HttpServer, get, post, web};
@@ -12,10 +13,16 @@ use argon2::password_hash::phc::PasswordHash;
 use argon2::password_hash::{PasswordHasher, PasswordVerifier};
 use backend::{KeyStore, PublicKeyMetadata};
 use serde::{Deserialize, Serialize};
-use shared_auth::{AuthenticatedUser, JwtIssuer, JwtVerifier, generate_ed25519_keypair_pem};
+use shared_auth::{
+    AuthenticatedUser, JwtIssuer, JwtVerifier, RevocationStore, generate_ed25519_keypair_pem,
+};
 use shared_protocol::SESSION_COOKIE_NAME;
+use tokio::sync::Semaphore;
 use tracing::{error, info, warn};
 use zeroize::Zeroizing;
+
+const MAX_PASSWORD_BYTES: usize = 1024;
+const DEFAULT_ARGON2_MAX_CONCURRENCY: usize = 4;
 
 #[derive(Debug, Deserialize, Serialize)]
 struct AuthUsersFile {
@@ -29,6 +36,8 @@ struct AppState {
     dummy_hash: Arc<String>,
     key_meta: PublicKeyMetadata,
     cookie_secure: bool,
+    argon2_permits: Arc<Semaphore>,
+    revocations: Option<RevocationStore>,
 }
 
 #[derive(Deserialize)]
@@ -62,12 +71,30 @@ async fn login(
     let username = req.username.trim().to_string();
     let password = Zeroizing::new(req.password.clone());
 
-    if username.is_empty() || password.is_empty() || username.len() > 128 {
+    if username.is_empty()
+        || password.is_empty()
+        || username.len() > 128
+        || password.len() > MAX_PASSWORD_BYTES
+    {
         return HttpResponse::Unauthorized().json(serde_json::json!({
             "error": "Invalid credentials",
             "code": "INVALID_CREDENTIALS"
         }));
     }
+
+    let Ok(_permit) = tokio::time::timeout(
+        Duration::from_secs(2),
+        Arc::clone(&state.argon2_permits).acquire_owned(),
+    )
+    .await
+    .map_err(|_| ())
+    .and_then(|res| res.map_err(|_| ())) else {
+        warn!("Login rate limited due to Argon2id concurrency saturation");
+        return HttpResponse::TooManyRequests().json(serde_json::json!({
+            "error": "Too many concurrent login requests",
+            "code": "RATE_LIMITED"
+        }));
+    };
 
     let user_found = state.users.contains_key(&username);
     let stored_hash = state
@@ -122,7 +149,17 @@ async fn login(
 }
 
 #[post("/logout")]
-async fn logout(state: web::Data<AppState>) -> HttpResponse {
+async fn logout(user: AuthenticatedUser, state: web::Data<AppState>) -> HttpResponse {
+    if let Some(revocations) = &state.revocations {
+        if let Err(err) = revocations.revoke(&user.session_id, user.claims.exp) {
+            error!(session_id = %user.session_id, "Failed to persist JWT revocation: {err}");
+            return HttpResponse::InternalServerError().json(serde_json::json!({
+                "error": "Logout failed",
+                "code": "LOGOUT_ERROR"
+            }));
+        }
+    }
+
     let cookie = Cookie::build(SESSION_COOKIE_NAME, "")
         .path("/")
         .http_only(true)
@@ -130,6 +167,8 @@ async fn logout(state: web::Data<AppState>) -> HttpResponse {
         .secure(state.cookie_secure)
         .max_age(CookieDuration::ZERO)
         .finish();
+
+    info!(username = %user.user_id, session_id = %user.session_id, "User logged out");
 
     HttpResponse::Ok().cookie(cookie).json(serde_json::json!({
         "status": "logged_out"
@@ -161,8 +200,8 @@ fn load_users_file(path: &Path) -> Result<HashMap<String, String>, String> {
         return Err("AUTH_USERS_FILE contains no users".to_string());
     }
     for (user, hash) in &parsed.users {
-        if user.trim().is_empty() {
-            return Err("AUTH_USERS_FILE contains empty username".to_string());
+        if user.trim().is_empty() || user.trim() != user {
+            return Err("AUTH_USERS_FILE contains invalid or padded username".to_string());
         }
         PasswordHash::new(hash)
             .map_err(|e| format!("Invalid Argon2 PHC hash for user '{user}': {e}"))?;
@@ -171,20 +210,38 @@ fn load_users_file(path: &Path) -> Result<HashMap<String, String>, String> {
 }
 
 fn write_restricted_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let mut rnd = [0u8; 8];
+    getrandom::fill(&mut rnd).map_err(|e| format!("CSPRNG error: {e}"))?;
+    let mut hex = String::with_capacity(16);
+    for b in rnd {
+        hex.push_str(&format!("{b:02x}"));
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("secret");
+    let tmp_path = path.with_file_name(format!(".{file_name}.{hex}.tmp"));
+
     let mut opts = fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
     let mut f = opts
-        .open(path)
-        .map_err(|e| format!("Failed to create '{}': {e}", path.display()))?;
-    f.write_all(bytes)
-        .map_err(|e| format!("Failed to write '{}': {e}", path.display()))?;
-    f.sync_all()
-        .map_err(|e| format!("Failed to sync '{}': {e}", path.display()))?;
+        .open(&tmp_path)
+        .map_err(|e| format!("Failed to create '{}': {e}", tmp_path.display()))?;
+    if let Err(e) = f.write_all(bytes).and_then(|_| f.sync_all()) {
+        drop(f);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("Failed to write '{}': {e}", tmp_path.display()));
+    }
+    drop(f);
+    if let Err(e) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("Failed to finalize '{}': {e}", path.display()));
+    }
     Ok(())
 }
 
@@ -205,7 +262,7 @@ fn init_dev_secrets(dir: &Path) -> Result<(), String> {
 
     let priv_path = dir.join("jwt_ed25519_private.pem");
     let pub_path = dir.join("jwt_ed25519_public.pem");
-    if !priv_path.exists() || !pub_path.exists() {
+    if !priv_path.exists() && !pub_path.exists() {
         let (priv_pem, pub_pem) =
             generate_ed25519_keypair_pem().map_err(|e| format!("Ed25519 keygen failed: {e}"))?;
         write_restricted_file(&priv_path, priv_pem.as_bytes())?;
@@ -218,7 +275,10 @@ fn init_dev_secrets(dir: &Path) -> Result<(), String> {
     if !keystore_path.exists() {
         KeyStore::generate_and_save(&keystore_path, "kek-2026-11-v1")
             .map_err(|e| format!("Failed to generate keystore: {e}"))?;
-        println!("Generated hybrid ML-KEM-1024 + X25519 keystore at {}", keystore_path.display());
+        println!(
+            "Generated hybrid ML-KEM-1024 + X25519 keystore at {}",
+            keystore_path.display()
+        );
     }
 
     let users_path = dir.join("users.json");
@@ -280,6 +340,10 @@ async fn main() -> std::io::Result<()> {
         error!("Fail-closed JWT verifier config error: {e}");
         std::process::exit(1);
     });
+    let revocations = RevocationStore::from_env_optional().unwrap_or_else(|e| {
+        error!("Fail-closed JWT revocation store config error: {e}");
+        std::process::exit(1);
+    });
 
     let users_file = env::var("AUTH_USERS_FILE").unwrap_or_else(|_| {
         error!("Missing required AUTH_USERS_FILE env var");
@@ -307,8 +371,14 @@ async fn main() -> std::io::Result<()> {
     );
 
     let cookie_secure = env::var("COOKIE_SECURE")
-        .map(|v| !v.eq_ignore_ascii_case("false"))
+        .map(|v| !v.trim().eq_ignore_ascii_case("false"))
         .unwrap_or(true);
+
+    let argon2_max = env::var("ARGON2_MAX_CONCURRENCY")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(DEFAULT_ARGON2_MAX_CONCURRENCY)
+        .clamp(1, 16);
 
     let bind_addr = env::var("KEY_GATE_BIND")
         .ok()
@@ -321,10 +391,17 @@ async fn main() -> std::io::Result<()> {
         dummy_hash,
         key_meta,
         cookie_secure,
+        argon2_permits: Arc::new(Semaphore::new(argon2_max)),
+        revocations,
     });
     let verifier_data = web::Data::new(verifier);
 
-    info!(bind = %bind_addr, cookie_secure, "Starting key-gate");
+    info!(
+        bind = %bind_addr,
+        cookie_secure,
+        argon2_max,
+        "Starting key-gate"
+    );
 
     HttpServer::new(move || {
         App::new()

@@ -121,7 +121,8 @@ impl CryptService {
             context,
             kem_ct.as_slice(),
             eph_pub.as_bytes(),
-        );
+        )
+        .map_err(|()| CryptError::EncryptionFailed)?;
         let aad_outer = build_aad(
             0x02,
             ENVELOPE_VERSION,
@@ -131,7 +132,8 @@ impl CryptService {
             context,
             kem_ct.as_slice(),
             eph_pub.as_bytes(),
-        );
+        )
+        .map_err(|()| CryptError::EncryptionFailed)?;
 
         // 6. Inner AEAD: AES-256-GCM-SIV
         let inner_cipher = Aes256GcmSiv::new(&AesKey::<Aes256GcmSiv>::from(*key_inner));
@@ -262,7 +264,8 @@ impl CryptService {
             context,
             kem_ct.as_slice(),
             eph_pub.as_bytes(),
-        );
+        )
+        .map_err(|()| CryptError::DecryptionFailed)?;
         let aad_inner = build_aad(
             0x01,
             envelope.version,
@@ -272,7 +275,8 @@ impl CryptService {
             context,
             kem_ct.as_slice(),
             eph_pub.as_bytes(),
-        );
+        )
+        .map_err(|()| CryptError::DecryptionFailed)?;
 
         // Verify outer XChaCha20-Poly1305 first
         let outer_cipher = XChaCha20Poly1305::new(&ChaChaKey::from(*key_outer));
@@ -369,23 +373,32 @@ fn build_aad(
     context: &str,
     kem_ct: &[u8],
     eph_pub: &[u8],
-) -> Vec<u8> {
-    fn push_lp(buf: &mut Vec<u8>, field: &[u8]) {
-        buf.extend_from_slice(&(field.len() as u32).to_be_bytes());
+) -> Result<Vec<u8>, ()> {
+    fn push_lp(buf: &mut Vec<u8>, field: &[u8]) -> Result<(), ()> {
+        let len = u32::try_from(field.len()).map_err(|_| ())?;
+        buf.extend_from_slice(&len.to_be_bytes());
         buf.extend_from_slice(field);
+        Ok(())
     }
 
-    let mut aad = Vec::with_capacity(64 + suite.len() + key_id.len() + user_id.len() + context.len());
+    let mut aad = Vec::with_capacity(
+        64 + suite.len()
+            + key_id.len()
+            + user_id.len()
+            + context.len()
+            + kem_ct.len()
+            + eph_pub.len(),
+    );
     aad.extend_from_slice(b"crypt-app-aad-v1");
     aad.push(layer);
     aad.push(version);
-    push_lp(&mut aad, suite.as_bytes());
-    push_lp(&mut aad, key_id.as_bytes());
-    push_lp(&mut aad, user_id.as_bytes());
-    push_lp(&mut aad, context.as_bytes());
-    push_lp(&mut aad, kem_ct);
-    push_lp(&mut aad, eph_pub);
-    aad
+    push_lp(&mut aad, suite.as_bytes())?;
+    push_lp(&mut aad, key_id.as_bytes())?;
+    push_lp(&mut aad, user_id.as_bytes())?;
+    push_lp(&mut aad, context.as_bytes())?;
+    push_lp(&mut aad, kem_ct)?;
+    push_lp(&mut aad, eph_pub)?;
+    Ok(aad)
 }
 
 #[cfg(test)]

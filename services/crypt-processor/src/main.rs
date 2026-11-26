@@ -138,11 +138,19 @@ async fn run_topic_consumer(
 
     info!(topic = %topic_name, consumer = %consumer_name, "Apache Iggy consumer started");
 
+    let mut err_backoff = std::time::Duration::from_millis(100);
+    const MAX_ERR_BACKOFF: std::time::Duration = std::time::Duration::from_secs(5);
+
     while let Some(item) = consumer.next().await {
         let received = match item {
-            Ok(msg) => msg,
+            Ok(msg) => {
+                err_backoff = std::time::Duration::from_millis(100);
+                msg
+            }
             Err(err) => {
-                warn!(topic = %topic_name, "Iggy consumer read warning: {err}");
+                warn!(topic = %topic_name, backoff_ms = err_backoff.as_millis(), "Iggy consumer read warning: {err}");
+                tokio::time::sleep(err_backoff).await;
+                err_backoff = (err_backoff * 2).min(MAX_ERR_BACKOFF);
                 continue;
             }
         };

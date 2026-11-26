@@ -1,19 +1,23 @@
 use std::collections::{HashMap, HashSet};
 use std::env;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use actix_web::{Error, HttpRequest, HttpResponse, get, http::header, web};
 use actix_ws::Message as WsMessage;
 use futures_util::StreamExt;
 use shared_auth::AuthenticatedUser;
 use tokio::sync::{Mutex, mpsc};
+use tokio::time::Instant;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 const WS_CHANNEL_CAPACITY: usize = 64;
 const MAX_CONNS_PER_SESSION: usize = 8;
 const MAX_TOTAL_CONNS: usize = 1024;
+const PING_INTERVAL: Duration = Duration::from_secs(20);
+const PONG_TIMEOUT: Duration = Duration::from_secs(60);
+const SEND_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, Hash, Eq, PartialEq)]
 struct SessionKey {
@@ -49,6 +53,12 @@ impl WebSocketManager {
         session_id: &str,
     ) -> Result<(Uuid, mpsc::Receiver<String>), RegisterError> {
         let mut sessions = self.sessions.lock().await;
+
+        // Prune any closed senders from aborted/failed upgrades before enforcing capacity caps.
+        sessions.retain(|_, conns| {
+            conns.retain(|_, tx| !tx.is_closed());
+            !conns.is_empty()
+        });
 
         let total_conns: usize = sessions.values().map(|m| m.len()).sum();
         if total_conns >= MAX_TOTAL_CONNS {
@@ -147,6 +157,15 @@ impl OriginAllowlist {
     }
 }
 
+fn remaining_token_ttl(exp_unix: i64) -> Duration {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let secs = (exp_unix - now).max(0) as u64;
+    Duration::from_secs(secs)
+}
+
 #[get("/ws")]
 pub async fn websocket(
     req: HttpRequest,
@@ -174,24 +193,43 @@ pub async fn websocket(
         }
     };
 
-    let (response, mut session, mut msg_stream) = actix_ws::handle(&req, body)?;
+    let (response, mut session, mut msg_stream) = match actix_ws::handle(&req, body) {
+        Ok(parts) => parts,
+        Err(err) => {
+            manager.remove(&user.user_id, &user.session_id, conn_id).await;
+            return Err(err);
+        }
+    };
+
     let manager_clone = manager.get_ref().clone();
     let user_id = user.user_id;
     let session_id = user.session_id;
+    let token_ttl = remaining_token_ttl(user.claims.exp);
 
     info!(conn_id = %conn_id, user_id = %user_id, "Authenticated WebSocket connected");
 
     actix_web::rt::spawn(async move {
-        let mut ping_timer = tokio::time::interval(Duration::from_secs(20));
+        let mut ping_timer = tokio::time::interval(PING_INTERVAL);
+        let mut last_pong = Instant::now();
+        let token_expiry = tokio::time::sleep(token_ttl);
+        tokio::pin!(token_expiry);
 
         loop {
             tokio::select! {
+                _ = &mut token_expiry => {
+                    debug!(conn_id = %conn_id, user_id = %user_id, "Closing WebSocket on JWT expiration");
+                    break;
+                }
                 incoming = msg_stream.next() => {
                     match incoming {
                         Some(Ok(WsMessage::Ping(bytes))) => {
-                            if session.pong(&bytes).await.is_err() {
+                            last_pong = Instant::now();
+                            if !matches!(tokio::time::timeout(SEND_TIMEOUT, session.pong(&bytes)).await, Ok(Ok(()))) {
                                 break;
                             }
+                        }
+                        Some(Ok(WsMessage::Pong(_))) => {
+                            last_pong = Instant::now();
                         }
                         Some(Ok(WsMessage::Close(_))) | None => break,
                         Some(Err(_)) => break,
@@ -201,7 +239,7 @@ pub async fn websocket(
                 outbound = rx.recv() => {
                     match outbound {
                         Some(msg) => {
-                            if session.text(msg).await.is_err() {
+                            if !matches!(tokio::time::timeout(SEND_TIMEOUT, session.text(msg)).await, Ok(Ok(()))) {
                                 break;
                             }
                         }
@@ -209,7 +247,11 @@ pub async fn websocket(
                     }
                 }
                 _ = ping_timer.tick() => {
-                    if session.ping(b"").await.is_err() {
+                    if last_pong.elapsed() > PONG_TIMEOUT {
+                        warn!(conn_id = %conn_id, user_id = %user_id, "Closing stale WebSocket after Pong timeout");
+                        break;
+                    }
+                    if !matches!(tokio::time::timeout(SEND_TIMEOUT, session.ping(b"")).await, Ok(Ok(()))) {
                         break;
                     }
                 }
@@ -252,15 +294,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn enforces_per_session_connection_limit() {
+    async fn enforces_per_session_connection_limit_and_prunes_closed_slots() {
         let mgr = WebSocketManager::new();
-        let mut conns = Vec::new();
+        let mut live_rxs = Vec::new();
         for _ in 0..MAX_CONNS_PER_SESSION {
-            conns.push(mgr.register("alice", "sess-1").await.unwrap());
+            let (_id, rx) = mgr.register("alice", "sess-1").await.unwrap();
+            live_rxs.push(rx);
         }
         let overflow = mgr.register("alice", "sess-1").await;
         assert_eq!(overflow.err(), Some(RegisterError::CapacityExceeded));
-        drop(conns);
+
+        // Drop all receivers (simulating failed/closed sockets) and ensure register prunes them.
+        drop(live_rxs);
+        let (_id_new, _rx_new) = mgr.register("alice", "sess-1").await.unwrap();
     }
 
     #[test]

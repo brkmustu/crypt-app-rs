@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::fs;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use chrono::Utc;
@@ -94,6 +94,15 @@ struct KeyStoreFile {
     keys: HashMap<String, StoredKeyRecord>,
 }
 
+/// Public-only view used by `load_metadata_from_file` to avoid decoding secret key material.
+#[derive(Deserialize)]
+struct KeyStoreMetadataFile {
+    version: u8,
+    suite: String,
+    active_key_id: String,
+    keys: HashMap<String, serde_json::Value>,
+}
+
 /// Persistent keystore supporting key rotation via `key_id`.
 #[derive(Clone)]
 pub struct KeyStore {
@@ -133,7 +142,9 @@ impl KeyStore {
     pub fn rotate_key(&mut self, new_key_id: impl Into<String>) -> Result<(), CryptError> {
         let new_key_id = new_key_id.into();
         if new_key_id.trim().is_empty() {
-            return Err(CryptError::KeyStoreError("key_id must not be empty".to_string()));
+            return Err(CryptError::KeyStoreError(
+                "key_id must not be empty".to_string(),
+            ));
         }
         if self.keys.contains_key(&new_key_id) {
             return Err(CryptError::KeyStoreError(format!(
@@ -170,7 +181,7 @@ impl KeyStore {
         }
     }
 
-    /// Persist keystore atomically; on Unix enforces 0600 permissions.
+    /// Persist keystore atomically using an unpredictable `create_new` temp file; on Unix enforces 0600 permissions.
     pub fn save_to_file(&self, path: &Path) -> Result<(), CryptError> {
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -214,9 +225,9 @@ impl KeyStore {
                 .map_err(|e| CryptError::KeyStoreError(format!("Serialization error: {e}")))?,
         );
 
-        let tmp_path = path.with_extension("json.tmp");
+        let tmp_path = unique_temp_path(path)?;
         let mut opts = fs::OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
+        opts.write(true).create_new(true);
 
         #[cfg(unix)]
         {
@@ -227,14 +238,22 @@ impl KeyStore {
         let mut file = opts
             .open(&tmp_path)
             .map_err(|e| CryptError::KeyStoreError(format!("Failed to open temp keystore: {e}")))?;
-        file.write_all(&serialized)
-            .map_err(|e| CryptError::KeyStoreError(format!("Failed to write keystore: {e}")))?;
-        file.sync_all()
-            .map_err(|e| CryptError::KeyStoreError(format!("Failed to sync keystore: {e}")))?;
+
+        if let Err(e) = file.write_all(&serialized).and_then(|_| file.sync_all()) {
+            drop(file);
+            let _ = fs::remove_file(&tmp_path);
+            return Err(CryptError::KeyStoreError(format!(
+                "Failed to write keystore: {e}"
+            )));
+        }
         drop(file);
 
-        fs::rename(&tmp_path, path)
-            .map_err(|e| CryptError::KeyStoreError(format!("Failed to finalize keystore: {e}")))?;
+        if let Err(e) = fs::rename(&tmp_path, path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(CryptError::KeyStoreError(format!(
+                "Failed to finalize keystore: {e}"
+            )));
+        }
 
         Ok(())
     }
@@ -267,11 +286,15 @@ impl KeyStore {
                     .decode(&rec.mlkem_seed_b64)
                     .map_err(|_| CryptError::KeyStoreError(format!("Bad ML-KEM seed for {kid}")))?,
             );
-            let seed_arr: [u8; 64] = seed_vec
-                .as_slice()
-                .try_into()
-                .map_err(|_| CryptError::KeyStoreError(format!("Invalid ML-KEM seed length for {kid}")))?;
-            let seed = Seed::from(seed_arr);
+            let seed_arr: Zeroizing<[u8; 64]> = Zeroizing::new(
+                seed_vec
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| {
+                        CryptError::KeyStoreError(format!("Invalid ML-KEM seed length for {kid}"))
+                    })?,
+            );
+            let seed = Seed::from(*seed_arr);
             let mlkem_dk = DecapsulationKey::from_seed(seed);
             let mlkem_ek = mlkem_dk.encapsulation_key().clone();
 
@@ -289,11 +312,15 @@ impl KeyStore {
                     .decode(&rec.x25519_secret_b64)
                     .map_err(|_| CryptError::KeyStoreError(format!("Bad X25519 secret for {kid}")))?,
             );
-            let x_sec_arr: [u8; 32] = x_sec_vec
-                .as_slice()
-                .try_into()
-                .map_err(|_| CryptError::KeyStoreError(format!("Invalid X25519 secret length for {kid}")))?;
-            let x25519_secret = X25519StaticSecret::from(x_sec_arr);
+            let x_sec_arr: Zeroizing<[u8; 32]> = Zeroizing::new(
+                x_sec_vec
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| {
+                        CryptError::KeyStoreError(format!("Invalid X25519 secret length for {kid}"))
+                    })?,
+            );
+            let x25519_secret = X25519StaticSecret::from(*x_sec_arr);
             let x25519_public = X25519PublicKey::from(&x25519_secret);
 
             let expected_xpub = BASE64
@@ -323,9 +350,72 @@ impl KeyStore {
         })
     }
 
-    /// Load only public metadata without retaining secret keys in memory (`key-gate` startup).
+    /// Load only public metadata without decoding secret keys into memory (`key-gate` startup).
     pub fn load_metadata_from_file(path: &Path) -> Result<PublicKeyMetadata, CryptError> {
-        let store = Self::load_from_file(path)?;
-        Ok(store.metadata())
+        let raw = fs::read(path)
+            .map_err(|e| CryptError::KeyStoreError(format!("Cannot read keystore: {e}")))?;
+        let parsed: KeyStoreMetadataFile = serde_json::from_slice(&raw)
+            .map_err(|e| CryptError::KeyStoreError(format!("Invalid keystore JSON: {e}")))?;
+
+        if parsed.version != 1 || parsed.suite != CRYPTO_SUITE {
+            return Err(CryptError::KeyStoreError(
+                "Unsupported keystore version or crypto suite".to_string(),
+            ));
+        }
+
+        if parsed.keys.is_empty() || !parsed.keys.contains_key(&parsed.active_key_id) {
+            return Err(CryptError::KeyStoreError(
+                "Keystore missing active_key_id".to_string(),
+            ));
+        }
+
+        let mut available_key_ids: Vec<String> = parsed.keys.into_keys().collect();
+        available_key_ids.sort();
+
+        Ok(PublicKeyMetadata {
+            active_key_id: parsed.active_key_id,
+            available_key_ids,
+            suite: parsed.suite,
+        })
+    }
+}
+
+fn unique_temp_path(target: &Path) -> Result<PathBuf, CryptError> {
+    let mut rnd = [0u8; 8];
+    getrandom::fill(&mut rnd)
+        .map_err(|e| CryptError::KeyStoreError(format!("CSPRNG error: {e}")))?;
+    let mut hex = String::with_capacity(16);
+    for b in rnd {
+        hex.push_str(&format!("{b:02x}"));
+    }
+    let file_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("keystore.json");
+    let tmp_name = format!(".{file_name}.{hex}.tmp");
+    Ok(target.with_file_name(tmp_name))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn load_metadata_from_file_reads_public_fields_only() {
+        let mut ks = KeyStore::new_ephemeral("kek-meta-v1");
+        ks.rotate_key("kek-meta-v2").unwrap();
+
+        let temp_path = std::env::temp_dir().join(format!(
+            "crypt-app-ks-meta-{}.json",
+            std::process::id()
+        ));
+        ks.save_to_file(&temp_path).unwrap();
+
+        let meta = KeyStore::load_metadata_from_file(&temp_path).unwrap();
+        let _ = std::fs::remove_file(&temp_path);
+
+        assert_eq!(meta.active_key_id, "kek-meta-v2");
+        assert_eq!(meta.available_key_ids, vec!["kek-meta-v1", "kek-meta-v2"]);
+        assert_eq!(meta.suite, CRYPTO_SUITE);
     }
 }

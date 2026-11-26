@@ -16,7 +16,13 @@ Bu doküman, `crypt-app-rs` projesinin mimari modernizasyon, kriptografik güçl
 - [x] **Adım 7 (Tamamlandı):** Dönüşüm sonrası `run-2` doğrulama denetimi (`228f1d7` üzerinde 4 paralel denetçi ile tamamlandı; [`docs/audits/run-2/REPORT.md`](audits/run-2/REPORT.md)).
   - `run-1` içindeki **10/10 confirmed** bulgu ve **2/2 deferred** birim tamamen kapatıldı.
   - `run-2` ile **0 Critical / 0 High / 3 Medium / 7 Low / 1 Info** yeni sertleştirme bulgusu ve **4 `needs_validation`** dağıtım izi raporlandı.
-- [ ] **Adım 8 (Sıradaki — Opsiyonel Sertleştirme):** `run-2` raporundaki 3 Medium + Low sertleştirme bulgularının giderilmesi (`nginx` `add_header` miras düzenlemesi, `crypt-processor` `actix_ws::handle` sıralama düzeltmesi, `key-gate` `/login` Argon2id `Semaphore` sınırı ve `jti` iptali).
+- [x] **Adım 8 (Tamamlandı):** `run-2` sertleştirme bulgularının giderilmesi tamamlandı:
+  - `nginx/security_headers.conf` ve `nginx/nginx.conf`: `/api/auth/` ve `/api/crypt/` üzerinde düşen güvenlik başlıkları giderildi, `Origin` doğrulaması sertleştirildi ve WS upgrade kontrolü eklendi.
+  - `frontend/svelte.config.js`, `api.js`, `ws.js`: `kit.csp` (`mode: 'hash'`) ile `script-src 'unsafe-inline'` kaldırıldı; erken WS mesaj tamponu, kod `1006` oturum kontrolü ve `logout()` hata kontrolü eklendi.
+  - `services/crypt-processor`: `actix_ws::handle` başarısız upgrade slot sızıntısı kapatıldı, `register()` kapalı göndericileri temizleyecek şekilde güncellendi, `Pong`/send/JWT `exp` zaman aşımları ve Iggy consumer `Err` üstel beklemesi eklendi.
+  - `services/key-gate` & `crates/shared-auth`: `POST /login` Argon2id `Semaphore` eşzamanlılık sınırı, `POST /logout` `AuthenticatedUser` + `JWT_REVOCATION_FILE` (`jti` iptal deposu), `getrandom`+`create_new` atomik dosya yazımı ve UTF-8 güvenli header ayrıştırması eklendi.
+  - `backend`: `KeyStore::load_metadata_from_file` gizli anahtarları okumadan yalnızca genel metadata ayrıştıracak şekilde yenilendi; `build_aad` `u32::try_from` kontrolü ve `create_new` geçici dosya güvenliği eklendi.
+  - `dev-start.sh`, `.env.example`, `.gitignore`: Numerik PID doğrulaması, Nginx temiz kapatma, `JWT_REVOCATION_FILE` ve `/frontend/.env*` dışlaması eklendi.
 
 ---
 
@@ -68,4 +74,4 @@ git pull origin master
 ```
 
 ### Bir Sonraki Oturumda Başlangıç İstemi
-> `docs/audits/run-2/REPORT.md içindeki Medium ve Low sertleştirme bulgularını (Nginx add_header snippet, WS actix_ws::handle sırası, key-gate Argon2id Semaphore ve jti iptali) uygula, testleri çalıştır ve değişiklikleri taahhüt et.`
+> `Canlı ortamda Apache Iggy TLS/ACL ve Nginx HTTPS/WSS yapılandırmalarını (docs/audits/run-2/NEEDS-VALIDATION.md) doğrulayarak üretime hazırlığı tamamla.`
