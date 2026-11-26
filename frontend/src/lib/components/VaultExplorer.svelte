@@ -8,6 +8,8 @@
   } from '$lib/api.js';
   import { vaultCrypto } from '$lib/crypto-bridge.js';
   import { pushToast } from '$lib/toast.svelte.js';
+  import Icon from './Icon.svelte';
+  import Modal from './Modal.svelte';
 
   let {
     username,
@@ -38,7 +40,7 @@
 
   let recoveryDisplayModal = $state(null); // { title, vaultId, recoveryKey, recoveryHint }
 
-  let unlockTarget = $state(null); // { vaultBlob, expectedParentId, replaceIndex: number | null }
+  let unlockTarget = $state(null); // { vaultBlob, expectedParentId }
   let unlockMode = $state('password'); // 'password' | 'recovery'
   let unlockSecret = $state('');
 
@@ -51,6 +53,7 @@
   let secretValue = $state('');
   let secretNotes = $state('');
   let revealedSecretIds = $state({});
+  let copiedKey = $state('');
 
   // Key management & Transfer modals
   let showRotateModal = $state(false);
@@ -105,6 +108,25 @@
     return Math.floor(Date.now() / 1000);
   }
 
+  function formatBytes(bytes) {
+    if (!Number.isFinite(bytes) || bytes < 1024) return `${bytes || 0} B`;
+    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+    if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+    return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  }
+
+  async function copyText(id, text) {
+    try {
+      await navigator.clipboard.writeText(text);
+      copiedKey = id;
+      setTimeout(() => {
+        if (copiedKey === id) copiedKey = '';
+      }, 1800);
+    } catch {
+      pushToast('warn', 'Kopyalanamadı', 'Pano erişimi tarayıcı tarafından engellendi.');
+    }
+  }
+
   async function saveUpdatedRoot(rootBlob, expectedRevision) {
     await upsertVault(rootBlob.vault_id, expectedRevision, rootBlob);
     if (onSyncRefresh) await onSyncRefresh();
@@ -113,7 +135,6 @@
   async function persistLayerPayload(mutatedPayload) {
     if (unlockedStack.length === 0) return;
 
-    // Seal bottom-most unlocked layer first, then bubble updated NestedVault blobs up to Root
     const nextStack = [...unlockedStack];
     const leafIdx = nextStack.length - 1;
     const oldRootRevision = nextStack[0].vaultBlob.revision;
@@ -442,16 +463,12 @@
         rotateNewPassword,
         rotateKdf
       );
-      // KeySlot mutation without body re-encryption: bump revision on root or replace KeySlot cleanly?
-      // Since ScramDB enforces revision increment on updates, seal current payload on rotated blob:
       const oldRootRev = unlockedStack[0].vaultBlob.revision;
       const nextStack = [...unlockedStack];
       const idx = nextStack.length - 1;
       nextStack[idx] = { ...nextStack[idx], vaultBlob: rotated };
       unlockedStack = nextStack;
       await persistLayerPayload(activeLayer.payload);
-      // Wait: persistLayerPayload used `oldRootRev` from inside the stack! Note if rotated on root,
-      // `rotated` had same `revision`, then `persistLayerPayload` bumped `revision` by +1!
       void oldRootRev;
       showRotateModal = false;
       rotateNewPassword = '';
@@ -588,67 +605,73 @@
 </script>
 
 <div class="space-y-6">
-  <!-- Breadcrumb Bar -->
-  <div class="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-800 bg-slate-900/70 px-5 py-3">
-    <div class="flex flex-wrap items-center gap-2 text-sm">
+  <!-- Breadcrumb & Layer Action Bar -->
+  <div class="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-white/[0.08] bg-zinc-900/50 px-4 py-3">
+    <div class="flex flex-wrap items-center gap-1.5 text-xs">
       <button
         type="button"
         onclick={lockAllVaults}
-        class={`cursor-pointer rounded-lg px-2.5 py-1 font-medium transition ${
+        class={`flex cursor-pointer items-center gap-1.5 rounded-lg px-2.5 py-1.5 font-medium transition ${
           unlockedStack.length === 0
-            ? 'bg-emerald-500/20 text-emerald-300'
-            : 'text-slate-300 hover:bg-slate-800'
+            ? 'bg-white/[0.08] text-zinc-100'
+            : 'text-zinc-400 hover:bg-white/[0.04] hover:text-zinc-200'
         }`}
       >
-        Kök Kasalar ({visibleRootVaults.length})
+        <Icon name="layers" size={14} class={unlockedStack.length === 0 ? 'text-emerald-400' : 'text-zinc-500'} />
+        <span>Kök Kasalar</span>
+        <span class="font-mono text-[11px] text-zinc-500 tabular-nums">({visibleRootVaults.length})</span>
       </button>
 
       {#each unlockedStack as frame, idx (frame.vaultBlob.vault_id)}
-        <span class="text-slate-600">/</span>
+        <Icon name="chevron-right" size={14} class="text-zinc-600" />
         <button
           type="button"
           onclick={() => lockFromIndex(idx + 1)}
-          class={`cursor-pointer rounded-lg px-2.5 py-1 font-medium transition ${
+          class={`flex cursor-pointer items-center gap-1.5 rounded-lg px-2.5 py-1.5 font-medium transition ${
             idx === unlockedStack.length - 1
-              ? 'bg-emerald-500/20 text-emerald-300'
-              : 'text-slate-300 hover:bg-slate-800'
+              ? 'border border-emerald-500/25 bg-emerald-500/10 text-emerald-300'
+              : 'text-zinc-400 hover:bg-white/[0.04] hover:text-zinc-200'
           }`}
         >
-          {frame.payload.metadata.name}
-          <span class="ml-1 text-[10px] opacity-75">({frame.payload.depth}/16)</span>
+          <span>{frame.payload.metadata.name}</span>
+          <span class="font-mono text-[10px] opacity-70 tabular-nums">{frame.payload.depth}/16</span>
         </button>
       {/each}
     </div>
 
     <div class="flex flex-wrap items-center gap-2">
       {#if unlockedStack.length === 0}
-        <label class="cursor-pointer rounded-xl border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs text-slate-200 hover:bg-slate-700">
-          .cvault İçe Aktar
+        <label class="flex cursor-pointer items-center gap-1.5 rounded-xl border border-white/[0.08] bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-300 transition hover:border-white/[0.16] hover:text-zinc-100">
+          <Icon name="upload" size={13} />
+          <span>.cvault İçe Aktar</span>
           <input type="file" accept=".cvault,application/octet-stream" class="hidden" onchange={handleImportCvault} />
         </label>
         <button
           type="button"
           onclick={() => (showCreateRoot = true)}
           disabled={!activeDeviceId}
-          class="cursor-pointer rounded-xl bg-emerald-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500 disabled:cursor-not-allowed disabled:opacity-50"
+          class="flex cursor-pointer items-center gap-1.5 rounded-xl bg-emerald-500 px-3.5 py-1.5 text-xs font-semibold text-zinc-950 transition hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-45"
         >
-          + Yeni Kök Kasa
+          <Icon name="plus" size={14} />
+          <span>Yeni Kasa</span>
         </button>
       {:else}
         <button
           type="button"
           onclick={() => (showCreateChild = true)}
           disabled={activeLayer.payload.depth >= 16}
-          class="cursor-pointer rounded-xl bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-500 disabled:opacity-50"
+          class="flex cursor-pointer items-center gap-1.5 rounded-xl bg-emerald-500 px-3 py-1.5 text-xs font-semibold text-zinc-950 transition hover:bg-emerald-400 disabled:opacity-45"
         >
-          + İç Kasa (Matruşka)
+          <Icon name="plus" size={14} />
+          <span>İç Kasa</span>
         </button>
         <button
           type="button"
           onclick={handleExportCvault}
-          class="cursor-pointer rounded-xl border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs text-slate-200 hover:bg-slate-700"
+          class="flex cursor-pointer items-center gap-1.5 rounded-xl border border-white/[0.08] bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-300 transition hover:border-white/[0.16] hover:text-zinc-100"
         >
-          .cvault Dışa Aktar
+          <Icon name="download" size={13} />
+          <span>.cvault</span>
         </button>
         <button
           type="button"
@@ -657,23 +680,26 @@
             showTransferModal = true;
           }}
           disabled={trustedOtherDevices.length === 0}
-          class="cursor-pointer rounded-xl border border-sky-500/40 bg-sky-950/60 px-3 py-1.5 text-xs font-semibold text-sky-200 hover:bg-sky-900/60 disabled:opacity-50"
+          class="flex cursor-pointer items-center gap-1.5 rounded-xl border border-white/[0.08] bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-300 transition hover:border-white/[0.16] hover:text-zinc-100 disabled:opacity-45"
         >
-          Cihaza Gönder
+          <Icon name="send" size={13} />
+          <span>Gönder</span>
         </button>
         <button
           type="button"
           onclick={() => (showRotateModal = true)}
-          class="cursor-pointer rounded-xl border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs text-slate-200 hover:bg-slate-700"
+          class="flex cursor-pointer items-center gap-1.5 rounded-xl border border-white/[0.08] bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-300 transition hover:border-white/[0.16] hover:text-zinc-100"
         >
-          Parola Değiştir
+          <Icon name="key" size={13} />
+          <span>Parola</span>
         </button>
         <button
           type="button"
           onclick={() => lockFromIndex(unlockedStack.length - 1)}
-          class="cursor-pointer rounded-xl border border-amber-500/40 bg-amber-950/50 px-3 py-1.5 text-xs font-semibold text-amber-200 hover:bg-amber-900/50"
+          class="flex cursor-pointer items-center gap-1.5 rounded-xl border border-amber-500/25 bg-amber-500/10 px-3 py-1.5 text-xs font-medium text-amber-200 transition hover:bg-amber-500/20"
         >
-          Bu Katmanı Kilitle
+          <Icon name="lock" size={13} />
+          <span>Kilitle</span>
         </button>
       {/if}
     </div>
@@ -682,37 +708,46 @@
   <!-- Root Vaults Grid OR Active Unlocked Layer -->
   {#if !activeLayer}
     {#if visibleRootVaults.length === 0}
-      <div class="rounded-2xl border border-dashed border-slate-800 bg-slate-900/40 p-12 text-center">
-        <p class="text-sm text-slate-300">Henüz senkronize edilmiş şifreli kök kasanız yok.</p>
-        <p class="mt-1 text-xs text-slate-500">
-          Birden fazla yan yana kök kasa açabilir, her birinin içine bağımsız parolalı matruşka kasalar yerleştirebilirsiniz.
+      <div class="flex flex-col items-center justify-center rounded-2xl border border-dashed border-white/[0.09] bg-zinc-900/30 px-6 py-16 text-center">
+        <div class="mb-4 flex h-12 w-12 items-center justify-center rounded-2xl border border-white/[0.08] bg-zinc-900 text-zinc-400">
+          <Icon name="lock" size={20} />
+        </div>
+        <p class="text-sm font-medium text-zinc-200">Henüz senkronize edilmiş şifreli kasanız yok</p>
+        <p class="mt-1.5 max-w-md text-xs leading-relaxed text-zinc-500">
+          Yan yana bağımsız kök kasalar açabilir, her birinin içine kendi parolasına sahip iç içe Matruşka kasalar yerleştirebilirsiniz.
         </p>
       </div>
     {:else}
       <div class="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
         {#each visibleRootVaults as entry (entry.vault_id)}
-          <div class="flex flex-col justify-between rounded-2xl border border-slate-800 bg-slate-900/75 p-5 shadow-lg">
+          <div class="group flex flex-col justify-between rounded-2xl border border-white/[0.08] bg-zinc-900/50 p-5 transition hover:border-white/[0.16]">
             <div>
-              <div class="flex items-center justify-between">
-                <span class="rounded bg-slate-800 px-2 py-0.5 font-mono text-[10px] text-slate-300">
-                  Rev #{entry.revision}
-                </span>
-                <span class="text-[11px] text-slate-400">
-                  {entry.vault.key_slots?.length || 1} KeySlot
-                </span>
+              <div class="flex items-center justify-between gap-2">
+                <div class="flex h-8 w-8 items-center justify-center rounded-lg border border-white/[0.08] bg-zinc-950 text-emerald-400">
+                  <Icon name="lock" size={15} />
+                </div>
+                <div class="flex items-center gap-1.5 font-mono text-[10px] text-zinc-400 tabular-nums">
+                  <span class="rounded border border-white/[0.07] bg-zinc-950 px-2 py-0.5">
+                    Rev #{entry.revision}
+                  </span>
+                  <span class="rounded border border-white/[0.07] bg-zinc-950 px-2 py-0.5">
+                    {entry.vault.key_slots?.length || 1} Slot
+                  </span>
+                </div>
               </div>
-              <div class="mt-3 font-mono text-xs text-emerald-300">
+
+              <div class="mt-4 truncate font-mono text-xs font-medium text-zinc-200" title={entry.vault_id}>
                 {entry.vault_id}
               </div>
-              <p class="mt-1 text-xs text-slate-400">
-                Güncelleyen cihaz: {entry.updated_by_device_id.slice(0, 14)}…
+              <p class="mt-1 font-mono text-[11px] text-zinc-500">
+                Cihaz: {entry.updated_by_device_id.slice(0, 12)}…
               </p>
-              <p class="mt-1 text-[11px] text-slate-500">
-                Zero-Knowledge kasa adı ve içeriği açılmadan sunucu veya istemci tarafından okunamaz.
+              <p class="mt-2.5 text-[11px] leading-relaxed text-zinc-500">
+                Zero-Knowledge kapsülü: kilit açılmadan kasa adı ve içeriği okunamaz.
               </p>
             </div>
 
-            <div class="mt-5 flex gap-2">
+            <div class="mt-5 flex items-center gap-2 border-t border-white/[0.06] pt-4">
               <button
                 type="button"
                 onclick={() => {
@@ -720,16 +755,19 @@
                   unlockMode = 'password';
                   unlockSecret = '';
                 }}
-                class="flex-1 cursor-pointer rounded-xl bg-emerald-600 px-3 py-2 text-xs font-semibold text-white hover:bg-emerald-500"
+                class="flex flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-xl bg-emerald-500 px-3 py-2 text-xs font-semibold text-zinc-950 transition hover:bg-emerald-400"
               >
-                Kasayı Aç
+                <Icon name="unlock" size={14} />
+                <span>Kilidi Aç</span>
               </button>
               <button
                 type="button"
                 onclick={() => handleDeleteRootVault(entry.vault_id)}
-                class="cursor-pointer rounded-xl border border-rose-500/40 bg-rose-950/40 px-3 py-2 text-xs text-rose-200 hover:bg-rose-900/50"
+                title="Kasayı sil"
+                aria-label="Kasayı sil"
+                class="cursor-pointer rounded-xl border border-white/[0.08] bg-zinc-950 p-2 text-zinc-500 transition hover:border-rose-500/35 hover:text-rose-300"
               >
-                Sil
+                <Icon name="trash" size={15} />
               </button>
             </div>
           </div>
@@ -738,30 +776,39 @@
     {/if}
   {:else}
     <!-- Active Unlocked Layer Contents -->
-    <div class="grid gap-6 lg:grid-cols-3">
-      <!-- Left: Add Items -->
-      <section class="rounded-2xl border border-slate-800 bg-slate-900/70 p-5">
-        <div class="mb-4 flex gap-1 rounded-xl bg-slate-950 p-1">
+    <div class="grid gap-6 lg:grid-cols-12">
+      <!-- Left: Add Items Composer -->
+      <section class="h-fit rounded-2xl border border-white/[0.08] bg-zinc-900/50 p-5 lg:col-span-4">
+        <div class="mb-4 grid grid-cols-3 gap-1 rounded-xl border border-white/[0.06] bg-zinc-950/90 p-1">
           <button
             type="button"
             onclick={() => (itemTab = 'note')}
-            class={`flex-1 cursor-pointer rounded-lg py-1.5 text-xs font-semibold ${itemTab === 'note' ? 'bg-slate-800 text-white' : 'text-slate-400'}`}
+            class={`flex cursor-pointer items-center justify-center gap-1.5 rounded-lg py-1.5 text-xs font-medium transition ${
+              itemTab === 'note' ? 'bg-zinc-800 text-zinc-100' : 'text-zinc-500 hover:text-zinc-300'
+            }`}
           >
-            Not Ekle
+            <Icon name="note" size={13} />
+            <span>Not</span>
           </button>
           <button
             type="button"
             onclick={() => (itemTab = 'secret')}
-            class={`flex-1 cursor-pointer rounded-lg py-1.5 text-xs font-semibold ${itemTab === 'secret' ? 'bg-slate-800 text-white' : 'text-slate-400'}`}
+            class={`flex cursor-pointer items-center justify-center gap-1.5 rounded-lg py-1.5 text-xs font-medium transition ${
+              itemTab === 'secret' ? 'bg-zinc-800 text-zinc-100' : 'text-zinc-500 hover:text-zinc-300'
+            }`}
           >
-            Sır Ekle
+            <Icon name="key" size={13} />
+            <span>Sır</span>
           </button>
           <button
             type="button"
             onclick={() => (itemTab = 'file')}
-            class={`flex-1 cursor-pointer rounded-lg py-1.5 text-xs font-semibold ${itemTab === 'file' ? 'bg-slate-800 text-white' : 'text-slate-400'}`}
+            class={`flex cursor-pointer items-center justify-center gap-1.5 rounded-lg py-1.5 text-xs font-medium transition ${
+              itemTab === 'file' ? 'bg-zinc-800 text-zinc-100' : 'text-zinc-500 hover:text-zinc-300'
+            }`}
           >
-            Dosya Yükle
+            <Icon name="file" size={13} />
+            <span>Dosya</span>
           </button>
         </div>
 
@@ -771,21 +818,22 @@
               type="text"
               bind:value={noteTitle}
               placeholder="Not başlığı"
-              class="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white outline-none focus:border-emerald-400"
+              class="w-full rounded-xl border border-white/[0.09] bg-zinc-950/80 px-3.5 py-2 text-sm text-zinc-100 placeholder-zinc-600 outline-none focus:border-emerald-400/70"
             />
             <textarea
-              rows="4"
+              rows="5"
               bind:value={noteBody}
               placeholder="Şifreli not içeriği..."
-              class="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white outline-none focus:border-emerald-400"
+              class="w-full rounded-xl border border-white/[0.09] bg-zinc-950/80 px-3.5 py-2.5 text-sm text-zinc-100 placeholder-zinc-600 outline-none focus:border-emerald-400/70"
             ></textarea>
             <button
               type="button"
               onclick={handleAddNote}
               disabled={working}
-              class="w-full cursor-pointer rounded-xl bg-emerald-600 py-2 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-60"
+              class="flex w-full cursor-pointer items-center justify-center gap-1.5 rounded-xl bg-emerald-500 py-2 text-xs font-semibold text-zinc-950 transition hover:bg-emerald-400 disabled:opacity-50"
             >
-              Notu Şifrele & Kaydet
+              <Icon name="plus" size={14} />
+              <span>Notu Şifrele & Kaydet</span>
             </button>
           </div>
         {:else if itemTab === 'secret'}
@@ -793,87 +841,96 @@
             <input
               type="text"
               bind:value={secretTitle}
-              placeholder="Sır adı (örn. Banka / Sunucu SSH)"
-              class="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white outline-none focus:border-emerald-400"
+              placeholder="Kayıt adı (örn. Sunucu SSH)"
+              class="w-full rounded-xl border border-white/[0.09] bg-zinc-950/80 px-3.5 py-2 text-sm text-zinc-100 placeholder-zinc-600 outline-none focus:border-emerald-400/70"
             />
             <div class="grid grid-cols-2 gap-2">
               <input
                 type="text"
                 bind:value={secretKey}
                 placeholder="Alan (örn. api_key)"
-                class="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white outline-none focus:border-emerald-400"
+                class="rounded-xl border border-white/[0.09] bg-zinc-950/80 px-3 py-2 text-xs text-zinc-100 placeholder-zinc-600 outline-none focus:border-emerald-400/70"
               />
               <input
                 type="password"
                 bind:value={secretValue}
                 placeholder="Gizli değer"
-                class="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white outline-none focus:border-emerald-400"
+                class="rounded-xl border border-white/[0.09] bg-zinc-950/80 px-3 py-2 text-xs text-zinc-100 placeholder-zinc-600 outline-none focus:border-emerald-400/70"
               />
             </div>
             <input
               type="text"
               bind:value={secretNotes}
               placeholder="Opsiyonel açıklama"
-              class="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white outline-none focus:border-emerald-400"
+              class="w-full rounded-xl border border-white/[0.09] bg-zinc-950/80 px-3.5 py-2 text-xs text-zinc-100 placeholder-zinc-600 outline-none focus:border-emerald-400/70"
             />
             <button
               type="button"
               onclick={handleAddSecret}
               disabled={working}
-              class="w-full cursor-pointer rounded-xl bg-emerald-600 py-2 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-60"
+              class="flex w-full cursor-pointer items-center justify-center gap-1.5 rounded-xl bg-emerald-500 py-2 text-xs font-semibold text-zinc-950 transition hover:bg-emerald-400 disabled:opacity-50"
             >
-              Sırrı Şifrele & Kaydet
+              <Icon name="plus" size={14} />
+              <span>Sırrı Şifrele & Kaydet</span>
             </button>
           </div>
         {:else}
           <div class="space-y-3">
-            <p class="text-xs text-slate-400">
-              Dosyalar tarayıcı Worker içinde 256 KiB parçalara bölünür; her parça bağımsız HKDF + kaskad AEAD ile şifrelenir.
+            <p class="text-xs leading-relaxed text-zinc-400">
+              Dosyalar istemci içinde 256 KiB parçalara ayrılıp bağımsız HKDF + kaskad AEAD ile şifrelenir.
             </p>
-            <label class="flex cursor-pointer flex-col items-center justify-center rounded-xl border border-dashed border-slate-700 bg-slate-950/60 p-6 text-center hover:border-emerald-500">
-              <span class="text-xs font-semibold text-emerald-300">Dosya Seç & Parçalı Şifrele</span>
-              <span class="mt-1 text-[11px] text-slate-500">PDF, fotoğraf, yedek dosyaları vb.</span>
+            <label class="flex cursor-pointer flex-col items-center justify-center rounded-xl border border-dashed border-white/[0.12] bg-zinc-950/60 p-6 text-center transition hover:border-emerald-500/45 hover:bg-zinc-950">
+              <Icon name="upload" size={18} class="mb-2 text-emerald-400" />
+              <span class="text-xs font-semibold text-zinc-200">Dosya Seç & Şifrele</span>
+              <span class="mt-1 text-[11px] text-zinc-500">PDF, görsel veya yedek dosyaları</span>
               <input type="file" class="hidden" onchange={handleFileUpload} disabled={working} />
             </label>
           </div>
         {/if}
       </section>
 
-      <!-- Right: Unlocked Items & Child Matryoshka Vaults -->
-      <section class="rounded-2xl border border-slate-800 bg-slate-900/70 p-6 lg:col-span-2">
-        <div class="mb-4 flex items-center justify-between">
+      <!-- Right: Unlocked Items & Nested Matryoshka Vaults -->
+      <section class="rounded-2xl border border-white/[0.08] bg-zinc-900/50 p-6 lg:col-span-8">
+        <div class="mb-5 flex flex-wrap items-center justify-between gap-3 border-b border-white/[0.07] pb-4">
           <div>
-            <h2 class="text-lg font-semibold text-white">{activeLayer.payload.metadata.name}</h2>
-            <p class="text-xs text-slate-400">
-              Katman {activeLayer.payload.depth}/{16} • {activeLayer.payload.items.length} öğe
+            <h2 class="text-base font-semibold tracking-tight text-zinc-100">
+              {activeLayer.payload.metadata.name}
+            </h2>
+            <p class="mt-0.5 font-mono text-[11px] text-zinc-500 tabular-nums">
+              Katman {activeLayer.payload.depth}/16 • {activeLayer.payload.items.length} öğe
             </p>
           </div>
-          <span class="rounded-full bg-emerald-500/15 px-2.5 py-1 text-[11px] font-semibold text-emerald-300">
+          <span class="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1 text-[11px] font-medium text-emerald-300">
+            <span class="h-1.5 w-1.5 rounded-full bg-emerald-400"></span>
             DEK Bellekte Açık
           </span>
         </div>
 
         {#if activeLayer.payload.items.length === 0}
-          <div class="rounded-xl border border-dashed border-slate-700 p-8 text-center text-sm text-slate-400">
-            Bu kasa henüz boş. Not, sır, şifreli dosya veya içine yeni bir Matruşka kasa ekleyebilirsiniz.
+          <div class="rounded-xl border border-dashed border-white/[0.08] bg-zinc-950/40 px-6 py-12 text-center">
+            <p class="text-sm font-medium text-zinc-300">Bu katman henüz boş</p>
+            <p class="mt-1 text-xs text-zinc-500">
+              Sol taraftan şifreli not, sır, dosya ekleyebilir veya üst menüden içine Matruşka alt kasa açabilirsiniz.
+            </p>
           </div>
         {:else}
           <div class="space-y-3">
             {#each activeLayer.payload.items as item, idx (item.vault_id || item.file_id || item.id || idx)}
               {#if item.type === 'nested_vault'}
-                <div class="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-indigo-500/35 bg-indigo-950/35 p-4">
-                  <div>
-                    <div class="flex items-center gap-2">
-                      <span class="rounded bg-indigo-500/30 px-2 py-0.5 text-[10px] font-bold uppercase text-indigo-200">
+                <div class="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-emerald-500/20 bg-zinc-950/70 p-4 transition hover:border-emerald-500/35">
+                  <div class="min-w-0">
+                    <div class="flex flex-wrap items-center gap-2">
+                      <span class="inline-flex items-center gap-1 rounded-md border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 text-[10px] font-semibold tracking-wider text-emerald-300 uppercase">
+                        <Icon name="layers" size={11} />
                         Matruşka Kasa
                       </span>
-                      <span class="font-mono text-xs text-indigo-200">{item.vault_id}</span>
+                      <span class="truncate font-mono text-xs text-zinc-200">{item.vault_id}</span>
                     </div>
-                    <p class="mt-1 text-[11px] text-slate-400">
-                      Soy bağlamlı kilitli alt kasa • Kendi bağımsız parolası ile açılır
+                    <p class="mt-1.5 text-[11px] text-zinc-500">
+                      Soy bağlamlı kilitli alt katman • Kendi bağımsız parolası ile açılır
                     </p>
                   </div>
-                  <div class="flex gap-2">
+                  <div class="flex items-center gap-2">
                     <button
                       type="button"
                       onclick={() => {
@@ -884,60 +941,66 @@
                         unlockMode = 'password';
                         unlockSecret = '';
                       }}
-                      class="cursor-pointer rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-500"
+                      class="flex cursor-pointer items-center gap-1.5 rounded-lg bg-zinc-100 px-3 py-1.5 text-xs font-semibold text-zinc-950 transition hover:bg-white"
                     >
-                      İçeri Gir & Aç
+                      <Icon name="unlock" size={13} />
+                      <span>İçeri Gir</span>
                     </button>
                     <button
                       type="button"
                       onclick={() => handleDeleteItem(idx)}
-                      class="cursor-pointer rounded-lg border border-rose-500/40 px-2.5 py-1.5 text-xs text-rose-200"
+                      aria-label="Alt kasayı sil"
+                      class="cursor-pointer rounded-lg border border-white/[0.08] p-1.5 text-zinc-500 transition hover:border-rose-500/35 hover:text-rose-300"
                     >
-                      Sil
+                      <Icon name="trash" size={14} />
                     </button>
                   </div>
                 </div>
               {:else if item.type === 'file'}
-                <div class="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-sky-500/30 bg-sky-950/25 p-4">
-                  <div>
-                    <div class="flex items-center gap-2">
-                      <span class="rounded bg-sky-500/20 px-2 py-0.5 text-[10px] font-bold uppercase text-sky-200">
-                        Dosya ({item.chunk_count} parça)
+                <div class="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-white/[0.08] bg-zinc-950/60 p-4 transition hover:border-white/[0.14]">
+                  <div class="min-w-0">
+                    <div class="flex flex-wrap items-center gap-2">
+                      <span class="inline-flex items-center gap-1 rounded-md border border-white/[0.08] bg-white/[0.04] px-2 py-0.5 text-[10px] font-medium text-zinc-300">
+                        <Icon name="file" size={11} />
+                        {item.chunk_count} parça
                       </span>
-                      <span class="text-sm font-semibold text-white">{item.filename}</span>
+                      <span class="truncate text-sm font-medium text-zinc-100">{item.filename}</span>
                     </div>
-                    <p class="mt-1 font-mono text-[11px] text-slate-400">
-                      {item.total_plaintext_bytes} bayt • SHA-256: {item.plaintext_sha256.slice(0, 16)}…
+                    <p class="mt-1.5 font-mono text-[11px] text-zinc-500 tabular-nums">
+                      {formatBytes(item.total_plaintext_bytes)} • SHA-256: {item.plaintext_sha256.slice(0, 16)}…
                     </p>
                   </div>
-                  <div class="flex gap-2">
+                  <div class="flex items-center gap-2">
                     <button
                       type="button"
                       onclick={() => handleFileDownload(item)}
                       disabled={working}
-                      class="cursor-pointer rounded-lg bg-sky-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-sky-500 disabled:opacity-60"
+                      class="flex cursor-pointer items-center gap-1.5 rounded-lg border border-white/[0.1] bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-200 transition hover:border-white/[0.2] hover:text-white disabled:opacity-50"
                     >
-                      İndir & Çöz
+                      <Icon name="download" size={13} />
+                      <span>İndir & Çöz</span>
                     </button>
                     <button
                       type="button"
                       onclick={() => handleDeleteItem(idx)}
-                      class="cursor-pointer rounded-lg border border-rose-500/40 px-2.5 py-1.5 text-xs text-rose-200"
+                      aria-label="Dosyayı sil"
+                      class="cursor-pointer rounded-lg border border-white/[0.08] p-1.5 text-zinc-500 transition hover:border-rose-500/35 hover:text-rose-300"
                     >
-                      Sil
+                      <Icon name="trash" size={14} />
                     </button>
                   </div>
                 </div>
               {:else if item.type === 'secret'}
-                <div class="rounded-xl border border-emerald-500/25 bg-slate-950/70 p-4">
+                <div class="rounded-xl border border-white/[0.08] bg-zinc-950/60 p-4">
                   <div class="flex items-center justify-between gap-2">
                     <div class="flex items-center gap-2">
-                      <span class="rounded bg-emerald-500/20 px-2 py-0.5 text-[10px] font-bold uppercase text-emerald-300">
+                      <span class="inline-flex items-center gap-1 rounded-md border border-white/[0.08] bg-white/[0.04] px-2 py-0.5 text-[10px] font-medium text-zinc-300">
+                        <Icon name="key" size={11} />
                         Sır
                       </span>
-                      <span class="text-sm font-semibold text-white">{item.title}</span>
+                      <span class="text-sm font-medium text-zinc-100">{item.title}</span>
                     </div>
-                    <div class="flex gap-2">
+                    <div class="flex items-center gap-1.5">
                       <button
                         type="button"
                         onclick={() =>
@@ -945,41 +1008,61 @@
                             ...revealedSecretIds,
                             [item.id]: !revealedSecretIds[item.id]
                           })}
-                        class="cursor-pointer rounded bg-slate-800 px-2.5 py-1 text-xs text-slate-200"
+                        class="flex cursor-pointer items-center gap-1 rounded-lg border border-white/[0.08] bg-zinc-900 px-2.5 py-1 text-xs text-zinc-300 transition hover:text-zinc-100"
                       >
-                        {revealedSecretIds[item.id] ? 'Gizle' : 'Göster'}
+                        <Icon name={revealedSecretIds[item.id] ? 'eye-off' : 'eye'} size={13} />
+                        <span>{revealedSecretIds[item.id] ? 'Gizle' : 'Göster'}</span>
                       </button>
                       <button
                         type="button"
                         onclick={() => handleDeleteItem(idx)}
-                        class="cursor-pointer rounded border border-rose-500/40 px-2.5 py-1 text-xs text-rose-200"
+                        aria-label="Sırrı sil"
+                        class="cursor-pointer rounded-lg border border-white/[0.08] p-1 text-zinc-500 transition hover:border-rose-500/35 hover:text-rose-300"
                       >
-                        Sil
+                        <Icon name="trash" size={14} />
                       </button>
                     </div>
                   </div>
-                  <div class="mt-2 space-y-1 font-mono text-xs text-slate-300">
+                  <div class="mt-3 space-y-1.5">
                     {#each Object.entries(item.fields || {}) as [k, v]}
-                      <div>
-                        <span class="text-slate-500">{k}:</span>
-                        <span class="ml-2">{revealedSecretIds[item.id] ? v : '••••••••••••'}</span>
+                      {@const copyToken = `${item.id}:${k}`}
+                      <div class="flex items-center justify-between gap-2 rounded-lg border border-white/[0.05] bg-zinc-900/60 px-3 py-1.5 font-mono text-xs">
+                        <div class="min-w-0 truncate">
+                          <span class="text-zinc-500">{k}:</span>
+                          <span class="ml-2 text-zinc-200">{revealedSecretIds[item.id] ? v : '••••••••••••'}</span>
+                        </div>
+                        <button
+                          type="button"
+                          onclick={() => copyText(copyToken, v)}
+                          title="Değeri kopyala"
+                          class="cursor-pointer rounded p-1 text-zinc-500 transition hover:text-emerald-300"
+                        >
+                          <Icon name={copiedKey === copyToken ? 'check' : 'copy'} size={13} />
+                        </button>
                       </div>
                     {/each}
                   </div>
+                  {#if item.notes}
+                    <p class="mt-2 text-xs text-zinc-500">{item.notes}</p>
+                  {/if}
                 </div>
               {:else if item.type === 'note'}
-                <div class="rounded-xl border border-slate-800 bg-slate-950/70 p-4">
+                <div class="rounded-xl border border-white/[0.08] bg-zinc-950/60 p-4">
                   <div class="flex items-center justify-between gap-2">
-                    <span class="text-sm font-semibold text-white">{item.title}</span>
+                    <div class="flex items-center gap-2">
+                      <Icon name="note" size={14} class="text-zinc-500" />
+                      <span class="text-sm font-medium text-zinc-100">{item.title}</span>
+                    </div>
                     <button
                       type="button"
                       onclick={() => handleDeleteItem(idx)}
-                      class="cursor-pointer rounded border border-rose-500/40 px-2.5 py-1 text-xs text-rose-200"
+                      aria-label="Notu sil"
+                      class="cursor-pointer rounded-lg border border-white/[0.08] p-1 text-zinc-500 transition hover:border-rose-500/35 hover:text-rose-300"
                     >
-                      Sil
+                      <Icon name="trash" size={14} />
                     </button>
                   </div>
-                  <p class="mt-2 whitespace-pre-wrap text-xs text-slate-300">{item.body}</p>
+                  <p class="mt-2 whitespace-pre-wrap text-xs leading-relaxed text-zinc-300">{item.body}</p>
                 </div>
               {/if}
             {/each}
@@ -991,292 +1074,310 @@
 </div>
 
 <!-- Modal: Create Root Vault -->
-{#if showCreateRoot}
-  <div class="fixed inset-0 z-40 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm">
-    <form
-      onsubmit={handleCreateRootVault}
-      class="w-full max-w-md space-y-4 rounded-2xl border border-slate-700 bg-slate-900 p-6 shadow-2xl"
+<Modal
+  open={showCreateRoot}
+  title="Yeni Kök Kasa"
+  subtitle="İstemci içinde Argon2id + Kaskad AEAD ile şifrelenip senkronize edilir."
+  onClose={() => {
+    showCreateRoot = false;
+    createPassword = '';
+  }}
+>
+  <form onsubmit={handleCreateRootVault} class="space-y-3.5">
+    <input
+      type="text"
+      bind:value={createName}
+      placeholder="Kasa adı (örn. Kişisel / İş)"
+      class="w-full rounded-xl border border-white/[0.09] bg-zinc-950 px-3.5 py-2.5 text-sm text-zinc-100 placeholder-zinc-600 outline-none focus:border-emerald-400/70"
+    />
+    <input
+      type="text"
+      bind:value={createDesc}
+      placeholder="Açıklama (opsiyonel)"
+      class="w-full rounded-xl border border-white/[0.09] bg-zinc-950 px-3.5 py-2.5 text-sm text-zinc-100 placeholder-zinc-600 outline-none focus:border-emerald-400/70"
+    />
+    <input
+      type="password"
+      bind:value={createPassword}
+      placeholder="Kasa parolası"
+      class="w-full rounded-xl border border-white/[0.09] bg-zinc-950 px-3.5 py-2.5 text-sm text-zinc-100 placeholder-zinc-600 outline-none focus:border-emerald-400/70"
+    />
+    <select
+      bind:value={createKdf}
+      class="w-full rounded-xl border border-white/[0.09] bg-zinc-950 px-3.5 py-2.5 text-sm text-zinc-100 outline-none focus:border-emerald-400/70"
     >
-      <h3 class="text-base font-semibold text-white">Yeni Kök Kasa Oluştur</h3>
-      <input
-        type="text"
-        bind:value={createName}
-        placeholder="Kasa adı (örn. Kişisel / İş)"
-        class="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
-      />
-      <input
-        type="text"
-        bind:value={createDesc}
-        placeholder="Açıklama (opsiyonel)"
-        class="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
-      />
-      <input
-        type="password"
-        bind:value={createPassword}
-        placeholder="Kasa parolası"
-        class="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
-      />
-      <select
-        bind:value={createKdf}
-        class="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+      <option value="standard">Argon2id Standart (64 MiB)</option>
+      <option value="mobile">Argon2id Hafif / Mobil (32 MiB)</option>
+    </select>
+    <label class="flex cursor-pointer items-center gap-2.5 text-xs text-zinc-300">
+      <input type="checkbox" bind:checked={createWithRecovery} class="accent-emerald-500" />
+      <span>İsteğe bağlı 256-bit Kurtarma Anahtarı oluştur</span>
+    </label>
+    <div class="flex justify-end gap-2 pt-2">
+      <button
+        type="button"
+        onclick={() => {
+          showCreateRoot = false;
+          createPassword = '';
+        }}
+        class="cursor-pointer rounded-xl border border-white/[0.08] bg-zinc-900 px-4 py-2 text-xs font-medium text-zinc-300 hover:text-zinc-100"
       >
-        <option value="standard">Argon2id Standart (64 MiB)</option>
-        <option value="mobile">Argon2id Hafif / Mobil (32 MiB)</option>
-      </select>
-      <label class="flex items-center gap-2 text-xs text-slate-300">
-        <input type="checkbox" bind:checked={createWithRecovery} />
-        İsteğe bağlı 256-bit Kurtarma Anahtarı (Recovery Key) oluştur
-      </label>
-      <div class="flex justify-end gap-2 pt-2">
-        <button
-          type="button"
-          onclick={() => {
-            showCreateRoot = false;
-            createPassword = '';
-          }}
-          class="cursor-pointer rounded-xl bg-slate-800 px-4 py-2 text-xs text-slate-300"
-        >
-          İptal
-        </button>
-        <button
-          type="submit"
-          disabled={working}
-          class="cursor-pointer rounded-xl bg-emerald-600 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-60"
-        >
-          {working ? 'Şifreleniyor...' : 'Oluştur & Senkronize Et'}
-        </button>
-      </div>
-    </form>
-  </div>
-{/if}
+        İptal
+      </button>
+      <button
+        type="submit"
+        disabled={working}
+        class="cursor-pointer rounded-xl bg-emerald-500 px-4 py-2 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 disabled:opacity-50"
+      >
+        {working ? 'Şifreleniyor...' : 'Oluştur'}
+      </button>
+    </div>
+  </form>
+</Modal>
 
 <!-- Modal: Create Nested Child Vault -->
-{#if showCreateChild}
-  <div class="fixed inset-0 z-40 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm">
-    <form
-      onsubmit={handleCreateChildVault}
-      class="w-full max-w-md space-y-4 rounded-2xl border border-indigo-500/40 bg-slate-900 p-6 shadow-2xl"
+<Modal
+  open={showCreateChild}
+  title="İç Kasa (Matruşka)"
+  subtitle="Üst katman açılmadan bu alt kasanın varlığı dahi bilinemez; bağımsız parolaya sahip olur."
+  onClose={() => {
+    showCreateChild = false;
+    childPassword = '';
+  }}
+>
+  <form onsubmit={handleCreateChildVault} class="space-y-3.5">
+    <input
+      type="text"
+      bind:value={childName}
+      placeholder="Alt kasa adı (örn. Finans / Soğuk Cüzdan)"
+      class="w-full rounded-xl border border-white/[0.09] bg-zinc-950 px-3.5 py-2.5 text-sm text-zinc-100 placeholder-zinc-600 outline-none focus:border-emerald-400/70"
+    />
+    <input
+      type="password"
+      bind:value={childPassword}
+      placeholder="Bağımsız alt kasa parolası"
+      class="w-full rounded-xl border border-white/[0.09] bg-zinc-950 px-3.5 py-2.5 text-sm text-zinc-100 placeholder-zinc-600 outline-none focus:border-emerald-400/70"
+    />
+    <select
+      bind:value={childKdf}
+      class="w-full rounded-xl border border-white/[0.09] bg-zinc-950 px-3.5 py-2.5 text-sm text-zinc-100 outline-none focus:border-emerald-400/70"
     >
-      <h3 class="text-base font-semibold text-white">İç Kasa (Matruşka) Ekle</h3>
-      <p class="text-xs text-slate-400">
-        Üst kasa açılmadan bu alt kasanın varlığı dahi bilinemez; tamamen bağımsız bir parolası olur.
-      </p>
-      <input
-        type="text"
-        bind:value={childName}
-        placeholder="Alt kasa adı (örn. Finans / Soğuk Cüzdan)"
-        class="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
-      />
-      <input
-        type="password"
-        bind:value={childPassword}
-        placeholder="Bağımsız alt kasa parolası"
-        class="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
-      />
-      <select
-        bind:value={childKdf}
-        class="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+      <option value="standard">Argon2id Standart (64 MiB)</option>
+      <option value="mobile">Argon2id Hafif / Mobil (32 MiB)</option>
+    </select>
+    <label class="flex cursor-pointer items-center gap-2.5 text-xs text-zinc-300">
+      <input type="checkbox" bind:checked={childWithRecovery} class="accent-emerald-500" />
+      <span>Bu alt kasa için de Kurtarma Anahtarı oluştur</span>
+    </label>
+    <div class="flex justify-end gap-2 pt-2">
+      <button
+        type="button"
+        onclick={() => {
+          showCreateChild = false;
+          childPassword = '';
+        }}
+        class="cursor-pointer rounded-xl border border-white/[0.08] bg-zinc-900 px-4 py-2 text-xs font-medium text-zinc-300 hover:text-zinc-100"
       >
-        <option value="standard">Argon2id Standart (64 MiB)</option>
-        <option value="mobile">Argon2id Hafif / Mobil (32 MiB)</option>
-      </select>
-      <label class="flex items-center gap-2 text-xs text-slate-300">
-        <input type="checkbox" bind:checked={childWithRecovery} />
-        Bu alt kasa için de Kurtarma Anahtarı oluştur
-      </label>
-      <div class="flex justify-end gap-2 pt-2">
-        <button
-          type="button"
-          onclick={() => {
-            showCreateChild = false;
-            childPassword = '';
-          }}
-          class="cursor-pointer rounded-xl bg-slate-800 px-4 py-2 text-xs text-slate-300"
-        >
-          İptal
-        </button>
-        <button
-          type="submit"
-          disabled={working}
-          class="cursor-pointer rounded-xl bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-500 disabled:opacity-60"
-        >
-          {working ? 'Şifreleniyor...' : 'Alt Kasayı Ekle'}
-        </button>
-      </div>
-    </form>
-  </div>
-{/if}
+        İptal
+      </button>
+      <button
+        type="submit"
+        disabled={working}
+        class="cursor-pointer rounded-xl bg-emerald-500 px-4 py-2 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 disabled:opacity-50"
+      >
+        {working ? 'Şifreleniyor...' : 'Alt Kasayı Ekle'}
+      </button>
+    </div>
+  </form>
+</Modal>
 
-<!-- Modal: Unlock Vault (Password or Recovery Key) -->
-{#if unlockTarget}
-  <div class="fixed inset-0 z-40 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm">
-    <form
-      onsubmit={handleUnlockSubmit}
-      class="w-full max-w-md space-y-4 rounded-2xl border border-slate-700 bg-slate-900 p-6 shadow-2xl"
-    >
-      <h3 class="text-base font-semibold text-white">Kasa Kilidini Aç</h3>
-      <div class="flex gap-1 rounded-xl bg-slate-950 p-1">
-        <button
-          type="button"
-          onclick={() => (unlockMode = 'password')}
-          class={`flex-1 cursor-pointer rounded-lg py-1.5 text-xs font-semibold ${unlockMode === 'password' ? 'bg-slate-800 text-white' : 'text-slate-400'}`}
-        >
-          Parola ile Aç
-        </button>
-        <button
-          type="button"
-          onclick={() => (unlockMode = 'recovery')}
-          class={`flex-1 cursor-pointer rounded-lg py-1.5 text-xs font-semibold ${unlockMode === 'recovery' ? 'bg-slate-800 text-white' : 'text-slate-400'}`}
-        >
-          Kurtarma Anahtarı
-        </button>
-      </div>
-      <input
-        type={unlockMode === 'password' ? 'password' : 'text'}
-        bind:value={unlockSecret}
-        placeholder={unlockMode === 'password' ? 'Kasa parolanız' : 'XXXX-XXXX-... (64 hex)'}
-        class="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white font-mono"
-      />
-      <div class="flex justify-end gap-2">
-        <button
-          type="button"
-          onclick={() => {
-            unlockTarget = null;
-            unlockSecret = '';
-          }}
-          class="cursor-pointer rounded-xl bg-slate-800 px-4 py-2 text-xs text-slate-300"
-        >
-          İptal
-        </button>
-        <button
-          type="submit"
-          disabled={working}
-          class="cursor-pointer rounded-xl bg-emerald-600 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-60"
-        >
-          {working ? 'Çözülüyor...' : 'Kilidi Aç'}
-        </button>
-      </div>
-    </form>
-  </div>
-{/if}
+<!-- Modal: Unlock Vault -->
+<Modal
+  open={Boolean(unlockTarget)}
+  title="Kasa Kilidini Aç"
+  subtitle="Parolanız yalnızca tarayıcı belleğinde KEK türetmek için kullanılır."
+  onClose={() => {
+    unlockTarget = null;
+    unlockSecret = '';
+  }}
+>
+  <form onsubmit={handleUnlockSubmit} class="space-y-4">
+    <div class="grid grid-cols-2 gap-1 rounded-xl border border-white/[0.07] bg-zinc-950 p-1">
+      <button
+        type="button"
+        onclick={() => (unlockMode = 'password')}
+        class={`cursor-pointer rounded-lg py-1.5 text-xs font-medium transition ${
+          unlockMode === 'password' ? 'bg-zinc-800 text-zinc-100' : 'text-zinc-500 hover:text-zinc-300'
+        }`}
+      >
+        Parola
+      </button>
+      <button
+        type="button"
+        onclick={() => (unlockMode = 'recovery')}
+        class={`cursor-pointer rounded-lg py-1.5 text-xs font-medium transition ${
+          unlockMode === 'recovery' ? 'bg-zinc-800 text-zinc-100' : 'text-zinc-500 hover:text-zinc-300'
+        }`}
+      >
+        Kurtarma Anahtarı
+      </button>
+    </div>
+    <input
+      type={unlockMode === 'password' ? 'password' : 'text'}
+      bind:value={unlockSecret}
+      placeholder={unlockMode === 'password' ? 'Kasa parolanız' : 'XXXX-XXXX-... (64 hex)'}
+      class="w-full rounded-xl border border-white/[0.09] bg-zinc-950 px-3.5 py-2.5 font-mono text-sm text-zinc-100 placeholder-zinc-600 outline-none focus:border-emerald-400/70"
+    />
+    <div class="flex justify-end gap-2">
+      <button
+        type="button"
+        onclick={() => {
+          unlockTarget = null;
+          unlockSecret = '';
+        }}
+        class="cursor-pointer rounded-xl border border-white/[0.08] bg-zinc-900 px-4 py-2 text-xs font-medium text-zinc-300 hover:text-zinc-100"
+      >
+        İptal
+      </button>
+      <button
+        type="submit"
+        disabled={working}
+        class="cursor-pointer rounded-xl bg-emerald-500 px-4 py-2 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 disabled:opacity-50"
+      >
+        {working ? 'Çözülüyor...' : 'Kilidi Aç'}
+      </button>
+    </div>
+  </form>
+</Modal>
 
 <!-- Modal: Rotate Password -->
-{#if showRotateModal}
-  <div class="fixed inset-0 z-40 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm">
-    <form
-      onsubmit={handleRotatePassword}
-      class="w-full max-w-md space-y-4 rounded-2xl border border-slate-700 bg-slate-900 p-6 shadow-2xl"
+<Modal
+  open={showRotateModal}
+  title="Kasa Parolasını Değiştir"
+  subtitle="Mevcut DEK yeni Argon2id anahtarı ile yeniden sarılır."
+  onClose={() => {
+    showRotateModal = false;
+    rotateNewPassword = '';
+  }}
+>
+  <form onsubmit={handleRotatePassword} class="space-y-3.5">
+    <input
+      type="password"
+      bind:value={rotateNewPassword}
+      placeholder="Yeni kasa parolası"
+      class="w-full rounded-xl border border-white/[0.09] bg-zinc-950 px-3.5 py-2.5 text-sm text-zinc-100 placeholder-zinc-600 outline-none focus:border-emerald-400/70"
+    />
+    <select
+      bind:value={rotateKdf}
+      class="w-full rounded-xl border border-white/[0.09] bg-zinc-950 px-3.5 py-2.5 text-sm text-zinc-100 outline-none focus:border-emerald-400/70"
     >
-      <h3 class="text-base font-semibold text-white">Kasa Parolasını Değiştir</h3>
-      <input
-        type="password"
-        bind:value={rotateNewPassword}
-        placeholder="Yeni kasa parolası"
-        class="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
-      />
-      <select
-        bind:value={rotateKdf}
-        class="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+      <option value="standard">Argon2id Standart (64 MiB)</option>
+      <option value="mobile">Argon2id Hafif / Mobil (32 MiB)</option>
+    </select>
+    <div class="flex justify-end gap-2 pt-1">
+      <button
+        type="button"
+        onclick={() => {
+          showRotateModal = false;
+          rotateNewPassword = '';
+        }}
+        class="cursor-pointer rounded-xl border border-white/[0.08] bg-zinc-900 px-4 py-2 text-xs font-medium text-zinc-300 hover:text-zinc-100"
       >
-        <option value="standard">Argon2id Standart (64 MiB)</option>
-        <option value="mobile">Argon2id Hafif / Mobil (32 MiB)</option>
-      </select>
-      <div class="flex justify-end gap-2">
-        <button
-          type="button"
-          onclick={() => {
-            showRotateModal = false;
-            rotateNewPassword = '';
-          }}
-          class="cursor-pointer rounded-xl bg-slate-800 px-4 py-2 text-xs text-slate-300"
-        >
-          İptal
-        </button>
-        <button
-          type="submit"
-          disabled={working}
-          class="cursor-pointer rounded-xl bg-emerald-600 px-4 py-2 text-xs font-semibold text-white"
-        >
-          Parolayı Güncelle
-        </button>
-      </div>
-    </form>
-  </div>
-{/if}
+        İptal
+      </button>
+      <button
+        type="submit"
+        disabled={working}
+        class="cursor-pointer rounded-xl bg-emerald-500 px-4 py-2 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 disabled:opacity-50"
+      >
+        Parolayı Güncelle
+      </button>
+    </div>
+  </form>
+</Modal>
 
-<!-- Modal: Send Transfer to Another Device -->
-{#if showTransferModal}
-  <div class="fixed inset-0 z-40 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm">
-    <form
-      onsubmit={handleSendTransfer}
-      class="w-full max-w-md space-y-4 rounded-2xl border border-sky-500/40 bg-slate-900 p-6 shadow-2xl"
+<!-- Modal: Send Transfer -->
+<Modal
+  open={showTransferModal}
+  title="Başka Cihaza Gönder (PushOnce)"
+  subtitle="ML-KEM-1024 + X25519 kapsülü hedef cihazın kimliğiyle mühürlenir ve alım onayı sonrası silinir."
+  onClose={() => (showTransferModal = false)}
+>
+  <form onsubmit={handleSendTransfer} class="space-y-3.5">
+    <select
+      bind:value={targetDeviceId}
+      class="w-full rounded-xl border border-white/[0.09] bg-zinc-950 px-3.5 py-2.5 text-sm text-zinc-100 outline-none focus:border-emerald-400/70"
     >
-      <h3 class="text-base font-semibold text-white">Başka Cihaza Şifreli Gönder (PushOnce)</h3>
-      <select
-        bind:value={targetDeviceId}
-        class="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+      {#each trustedOtherDevices as d (d.device_id)}
+        <option value={d.device_id}>{d.device_name} ({d.platform}) — {d.device_id.slice(0, 12)}…</option>
+      {/each}
+    </select>
+    <select
+      bind:value={transferTtl}
+      class="w-full rounded-xl border border-white/[0.09] bg-zinc-950 px-3.5 py-2.5 text-sm text-zinc-100 outline-none focus:border-emerald-400/70"
+    >
+      <option value={3600}>1 Saat Geçerlilik (TTL)</option>
+      <option value={86400}>24 Saat Geçerlilik (TTL)</option>
+      <option value={604800}>7 Gün Geçerlilik (TTL)</option>
+    </select>
+    <div class="flex justify-end gap-2 pt-1">
+      <button
+        type="button"
+        onclick={() => (showTransferModal = false)}
+        class="cursor-pointer rounded-xl border border-white/[0.08] bg-zinc-900 px-4 py-2 text-xs font-medium text-zinc-300 hover:text-zinc-100"
       >
-        {#each trustedOtherDevices as d (d.device_id)}
-          <option value={d.device_id}>{d.device_name} ({d.platform}) — {d.device_id.slice(0, 12)}…</option>
-        {/each}
-      </select>
-      <select
-        bind:value={transferTtl}
-        class="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+        İptal
+      </button>
+      <button
+        type="submit"
+        disabled={working}
+        class="cursor-pointer rounded-xl bg-emerald-500 px-4 py-2 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 disabled:opacity-50"
       >
-        <option value={3600}>1 Saat Geçerlilik (TTL)</option>
-        <option value={86400}>24 Saat Geçerlilik (TTL)</option>
-        <option value={604800}>7 Gün Geçerlilik (TTL)</option>
-      </select>
-      <div class="flex justify-end gap-2">
-        <button
-          type="button"
-          onclick={() => (showTransferModal = false)}
-          class="cursor-pointer rounded-xl bg-slate-800 px-4 py-2 text-xs text-slate-300"
-        >
-          İptal
-        </button>
-        <button
-          type="submit"
-          disabled={working}
-          class="cursor-pointer rounded-xl bg-sky-600 px-4 py-2 text-xs font-semibold text-white hover:bg-sky-500 disabled:opacity-60"
-        >
-          {working ? 'Kapsülleniyor...' : 'ML-KEM-1024 + Ed25519 Gönder'}
-        </button>
-      </div>
-    </form>
-  </div>
-{/if}
+        {working ? 'Kapsülleniyor...' : 'Şifrele & Gönder'}
+      </button>
+    </div>
+  </form>
+</Modal>
 
 <!-- Modal: One-Time Recovery Key Display -->
-{#if recoveryDisplayModal}
-  <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4 backdrop-blur-sm">
-    <div class="w-full max-w-lg space-y-4 rounded-2xl border border-amber-500/50 bg-slate-900 p-6 shadow-2xl">
-      <h3 class="text-base font-semibold text-amber-300">
-        Kurtarma Anahtarınızı Güvenle Saklayın ({recoveryDisplayModal.title})
-      </h3>
-      <p class="text-xs text-slate-300">
-        Bu anahtar sunucuda saklanmaz ve bir daha görüntülenmez. Parolanızı unutursanız kasanızı yalnızca bu anahtarla açabilirsiniz.
-      </p>
-      <div class="break-all rounded-xl border border-slate-700 bg-slate-950 p-3 font-mono text-xs text-emerald-300">
+<Modal
+  open={Boolean(recoveryDisplayModal)}
+  title={recoveryDisplayModal ? `Kurtarma Anahtarı (${recoveryDisplayModal.title})` : ''}
+  subtitle="Bu 256-bit anahtar sunucuda saklanmaz ve bir daha gösterilmez."
+  maxWidth="max-w-lg"
+  tone="warn"
+  onClose={() => (recoveryDisplayModal = null)}
+>
+  {#if recoveryDisplayModal}
+    <div class="space-y-4">
+      <div class="rounded-xl border border-white/[0.09] bg-zinc-950 p-3.5 font-mono text-xs break-all text-emerald-300 select-all">
         {recoveryDisplayModal.recoveryKey}
       </div>
-      <div class="flex justify-end gap-2">
+      <div class="flex flex-wrap justify-end gap-2">
+        <button
+          type="button"
+          onclick={() => copyText('recovery', recoveryDisplayModal.recoveryKey)}
+          class="flex cursor-pointer items-center gap-1.5 rounded-xl border border-white/[0.08] bg-zinc-900 px-3.5 py-2 text-xs font-medium text-zinc-200 hover:border-white/[0.16]"
+        >
+          <Icon name={copiedKey === 'recovery' ? 'check' : 'copy'} size={13} />
+          <span>{copiedKey === 'recovery' ? 'Kopyalandı' : 'Kopyala'}</span>
+        </button>
         <button
           type="button"
           onclick={downloadRecoveryTxt}
-          class="cursor-pointer rounded-xl border border-amber-500/40 bg-amber-950/60 px-4 py-2 text-xs font-semibold text-amber-200"
+          class="flex cursor-pointer items-center gap-1.5 rounded-xl border border-amber-500/35 bg-amber-500/10 px-3.5 py-2 text-xs font-medium text-amber-200 hover:bg-amber-500/20"
         >
-          .txt İndir
+          <Icon name="download" size={13} />
+          <span>.txt İndir</span>
         </button>
         <button
           type="button"
           onclick={() => (recoveryDisplayModal = null)}
-          class="cursor-pointer rounded-xl bg-emerald-600 px-4 py-2 text-xs font-semibold text-white"
+          class="cursor-pointer rounded-xl bg-emerald-500 px-4 py-2 text-xs font-semibold text-zinc-950 hover:bg-emerald-400"
         >
           Kaydettim, Kapat
         </button>
       </div>
     </div>
-  </div>
-{/if}
+  {/if}
+</Modal>

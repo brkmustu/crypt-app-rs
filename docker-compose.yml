@@ -9,7 +9,7 @@ services:
     environment:
       SCRAMDB_INITIAL_PASSWORD: ${SCRAMDB_PASSWORD:-scramdb-dev-password}
     ports:
-      - "127.0.0.1:${SCRAMDB_PORT:-5432}:5432"
+      - "127.0.0.1:${SCRAMDB_PORT:-15432}:5432"
     volumes:
       - scramdb_data:/var/lib/scramdb
 
@@ -27,10 +27,146 @@ services:
       IGGY_ROOT_PASSWORD: ${IGGY_ROOT_PASSWORD:-iggy}
       IGGY_TCP_ADDRESS: 0.0.0.0:8090
       IGGY_HTTP_ADDRESS: 0.0.0.0:3000
-      IGGY_NODE_ADVERTISED_ADDRESS: ${IGGY_NODE_ADVERTISED_ADDRESS:-127.0.0.1}
+      IGGY_NODE_ADVERTISED_ADDRESS: ${IGGY_NODE_ADVERTISED_ADDRESS:-iggy}
     volumes:
       - iggy_data:/local_data
+
+  secrets-init:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.services
+    image: crypt-app-services:local
+    container_name: crypt-app-secrets-init
+    restart: "no"
+    command:
+      - "sh"
+      - "-c"
+      - "key-gate --init-dev-secrets /secrets && touch /secrets/revoked_jti.txt && chmod 600 /secrets/revoked_jti.txt"
+    environment:
+      DEV_ADMIN_USERNAME: ${DEV_ADMIN_USERNAME:-admin}
+      DEV_ADMIN_PASSWORD: ${DEV_ADMIN_PASSWORD:-CryptApp-Dev-2026!}
+    volumes:
+      - app_secrets:/secrets
+
+  key-gate:
+    image: crypt-app-services:local
+    container_name: crypt-app-key-gate
+    restart: unless-stopped
+    command: ["key-gate"]
+    depends_on:
+      secrets-init:
+        condition: service_completed_successfully
+      scramdb:
+        condition: service_started
+    environment:
+      KEY_GATE_BIND: 0.0.0.0:8082
+      DATABASE_URL: postgres://scramdb:${SCRAMDB_PASSWORD:-scramdb-dev-password}@scramdb:5432/scramdb
+      JWT_ED25519_PRIVATE_KEY_PATH: /secrets/jwt_ed25519_private.pem
+      JWT_ED25519_PUBLIC_KEY_PATH: /secrets/jwt_ed25519_public.pem
+      JWT_REVOCATION_FILE: /secrets/revoked_jti.txt
+      JWT_ISSUER: ${JWT_ISSUER:-crypt-app-key-gate}
+      JWT_AUDIENCE: ${JWT_AUDIENCE:-crypt-app-services}
+      JWT_TTL_SECS: ${JWT_TTL_SECS:-3600}
+      AUTH_USERS_FILE: /secrets/users.json
+      ARGON2_MAX_CONCURRENCY: ${ARGON2_MAX_CONCURRENCY:-4}
+      CRYPT_KEYSTORE_PATH: /secrets/keystore.json
+      ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-http://localhost,http://localhost:5173,https://localhost,http://127.0.0.1,https://127.0.0.1,tauri://localhost}
+      COOKIE_SECURE: ${COOKIE_SECURE:-false}
+      RUST_LOG: ${RUST_LOG:-info}
+    volumes:
+      - app_secrets:/secrets
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://127.0.0.1:8082/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 5s
+
+  jwt-validator:
+    image: crypt-app-services:local
+    container_name: crypt-app-jwt-validator
+    restart: unless-stopped
+    command: ["jwt-validator"]
+    depends_on:
+      secrets-init:
+        condition: service_completed_successfully
+      scramdb:
+        condition: service_started
+    environment:
+      JWT_VALIDATOR_BIND: 0.0.0.0:8084
+      DATABASE_URL: postgres://scramdb:${SCRAMDB_PASSWORD:-scramdb-dev-password}@scramdb:5432/scramdb
+      JWT_ED25519_PUBLIC_KEY_PATH: /secrets/jwt_ed25519_public.pem
+      JWT_REVOCATION_FILE: /secrets/revoked_jti.txt
+      JWT_ISSUER: ${JWT_ISSUER:-crypt-app-key-gate}
+      JWT_AUDIENCE: ${JWT_AUDIENCE:-crypt-app-services}
+      RUST_LOG: ${RUST_LOG:-info}
+    volumes:
+      - app_secrets:/secrets:ro
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://127.0.0.1:8084/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 5s
+
+  vault-relay:
+    image: crypt-app-services:local
+    container_name: crypt-app-vault-relay
+    restart: unless-stopped
+    command: ["vault-relay"]
+    depends_on:
+      secrets-init:
+        condition: service_completed_successfully
+      scramdb:
+        condition: service_started
+      iggy:
+        condition: service_started
+    environment:
+      VAULT_RELAY_BIND: 0.0.0.0:8085
+      DATABASE_URL: postgres://scramdb:${SCRAMDB_PASSWORD:-scramdb-dev-password}@scramdb:5432/scramdb
+      JWT_ED25519_PUBLIC_KEY_PATH: /secrets/jwt_ed25519_public.pem
+      JWT_REVOCATION_FILE: /secrets/revoked_jti.txt
+      JWT_ISSUER: ${JWT_ISSUER:-crypt-app-key-gate}
+      JWT_AUDIENCE: ${JWT_AUDIENCE:-crypt-app-services}
+      IGGY_CONNECTION_STRING: iggy+tcp://${IGGY_ROOT_USERNAME:-iggy}:${IGGY_ROOT_PASSWORD:-iggy}@iggy:8090?reconnection_retries=unlimited&reconnection_interval=1s
+      IGGY_STREAM_NAME: ${IGGY_STREAM_NAME:-vault-stream}
+      IGGY_TRANSFERS_TOPIC: ${IGGY_TRANSFERS_TOPIC:-vault-transfers}
+      IGGY_SYNC_TOPIC: ${IGGY_SYNC_TOPIC:-vault-sync}
+      ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-http://localhost,http://localhost:5173,https://localhost,http://127.0.0.1,https://127.0.0.1,tauri://localhost}
+      RUST_LOG: ${RUST_LOG:-info}
+    volumes:
+      - app_secrets:/secrets:ro
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://127.0.0.1:8085/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 5s
+
+  web:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.web
+    image: crypt-app-web:local
+    container_name: crypt-app-web
+    restart: unless-stopped
+    depends_on:
+      key-gate:
+        condition: service_healthy
+      jwt-validator:
+        condition: service_healthy
+      vault-relay:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${APP_HTTP_PORT:-80}:80"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1/"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 2s
 
 volumes:
   scramdb_data:
   iggy_data:
+  app_secrets:

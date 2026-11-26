@@ -8,6 +8,7 @@
   import { vaultCrypto } from '$lib/crypto-bridge.js';
   import { recordSeenTransfer } from '$lib/device-store.js';
   import { pushToast } from '$lib/toast.svelte.js';
+  import Icon from './Icon.svelte';
 
   let {
     username,
@@ -75,21 +76,17 @@
         latestEnvelope
       );
 
-      // Upload any inline encrypted chunks under ScramDB content-addressed store before syncing vault
       const inlineChunks = Object.values(bundle.inline_chunks || {});
       for (const chunk of inlineChunks) {
         const blobId = await sha256HexFromBase64(chunk.ciphertext_b64);
         await uploadChunk(blobId, bundle.vault.vault_id, chunk);
       }
 
-      // Send signed DeliveryAck so server purges PushOnce envelope immediately
       await ackTransfer(env.transfer_id, ack);
 
-      // Persist received encrypted VaultBlob into user's synced vaults
       try {
         await upsertVault(bundle.vault.vault_id, null, bundle.vault);
       } catch {
-        // If vault already exists on server with newer revision, let user inspect/import via .cvault if needed
         pushToast(
           'info',
           'Kasa Güncellemesi İndirildi',
@@ -160,67 +157,76 @@
   }
 </script>
 
-<section class="rounded-2xl border border-slate-800 bg-slate-900/70 p-6">
-  <div class="flex items-center justify-between gap-3">
+<section class="rounded-2xl border border-white/[0.08] bg-zinc-900/50 p-6">
+  <div class="flex flex-wrap items-center justify-between gap-3 border-b border-white/[0.07] pb-4">
     <div>
-      <h2 class="text-base font-semibold text-white">
-        Bu Cihaza Gelen Şifreli Aktarımlar ({pendingTransfers.length})
+      <h2 class="text-sm font-semibold tracking-tight text-zinc-100">
+        Gelen Şifreli Aktarımlar
+        <span class="ml-1.5 font-mono text-xs text-zinc-500 tabular-nums">({pendingTransfers.length})</span>
       </h2>
-      <p class="mt-0.5 text-xs text-slate-400">
-        Her paket gönderici Ed25519 imzası + hedef cihaz ML-KEM-1024/X25519 zarfı taşır; alımda ACK sonrası sunucudan silinir.
+      <p class="mt-1 text-xs text-zinc-400">
+        Ed25519 imzalı + ML-KEM-1024/X25519 zarfları; alımda imzalı ACK sonrası sunucudan kalıcı olarak silinir.
       </p>
     </div>
     <button
       type="button"
       onclick={onRefresh}
-      class="cursor-pointer rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs text-slate-200 hover:bg-slate-700"
+      class="flex cursor-pointer items-center gap-1.5 rounded-lg border border-white/[0.08] bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-300 transition hover:border-white/[0.16] hover:text-zinc-100"
     >
-      Yenile
+      <Icon name="refresh" size={13} />
+      <span>Yenile</span>
     </button>
   </div>
 
   {#if pendingTransfers.length === 0}
-    <div class="mt-6 rounded-xl border border-dashed border-slate-700 p-10 text-center text-sm text-slate-400">
-      Bu cihaz için bekleyen gelen aktarım bulunmuyor.
+    <div class="mt-6 flex flex-col items-center justify-center rounded-xl border border-dashed border-white/[0.08] bg-zinc-950/40 px-6 py-12 text-center">
+      <div class="mb-3 flex h-10 w-10 items-center justify-center rounded-xl border border-white/[0.08] bg-zinc-900 text-zinc-500">
+        <Icon name="inbox" size={18} />
+      </div>
+      <p class="text-sm font-medium text-zinc-300">Bekleyen aktarım yok</p>
+      <p class="mt-1 text-xs text-zinc-500">Diğer cihazlarınızdan PushOnce zarfı gönderildiğinde burada anlık görünür.</p>
     </div>
   {:else}
-    <div class="mt-4 space-y-3">
+    <div class="mt-5 space-y-3">
       {#each pendingTransfers as tr (tr.transfer_id)}
-        <div class="rounded-xl border border-slate-800 bg-slate-950/60 p-4">
+        <div class="rounded-xl border border-white/[0.08] bg-zinc-950/60 p-4 transition hover:border-white/[0.14]">
           <div class="flex flex-wrap items-center justify-between gap-4">
-            <div>
-              <div class="flex items-center gap-2">
-                <span class="rounded bg-indigo-500/20 px-2 py-0.5 text-[10px] font-semibold uppercase text-indigo-300">
+            <div class="min-w-0 space-y-1">
+              <div class="flex flex-wrap items-center gap-2">
+                <span class="rounded-md border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 font-mono text-[10px] font-semibold tracking-wider text-emerald-300 uppercase">
                   {tr.mode}
                 </span>
-                <span class="text-sm font-semibold text-white">
-                  Gönderen: {deviceLabel(tr.sender_device_id)}
+                <span class="text-sm font-medium text-zinc-100">
+                  {deviceLabel(tr.sender_device_id)}
                 </span>
               </div>
-              <div class="mt-1 font-mono text-[11px] text-slate-400">
-                ID: {tr.transfer_id} • SHA-256: {tr.ciphertext_sha256.slice(0, 16)}…
+              <div class="flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-[11px] text-zinc-500 tabular-nums">
+                <span>ID: {tr.transfer_id.slice(0, 14)}…</span>
+                <span>SHA-256: {tr.ciphertext_sha256.slice(0, 16)}…</span>
               </div>
-              <div class="mt-1 text-xs text-slate-400">
-                Son Geçerlilik (TTL): {formatTs(tr.expires_at)}
+              <div class="text-[11px] text-zinc-500 tabular-nums">
+                Son geçerlilik: {formatTs(tr.expires_at)}
               </div>
             </div>
 
-            <div class="flex flex-wrap gap-2">
+            <div class="flex flex-wrap items-center gap-2">
               <button
                 type="button"
                 onclick={() => handleAcceptTransfer(tr)}
                 disabled={busyId === tr.transfer_id}
-                class="cursor-pointer rounded-lg bg-emerald-600 px-3 py-2 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-60"
+                class="flex cursor-pointer items-center gap-1.5 rounded-lg bg-emerald-500 px-3 py-1.5 text-xs font-semibold text-zinc-950 transition hover:bg-emerald-400 disabled:opacity-50"
               >
-                {busyId === tr.transfer_id ? 'Doğrulanıyor...' : 'Doğrula, ACK Gönder & Senkronize Et'}
+                <Icon name="check" size={13} />
+                <span>{busyId === tr.transfer_id ? 'Doğrulanıyor...' : 'Doğrula & Al'}</span>
               </button>
               <button
                 type="button"
                 onclick={() => handleDownloadBundle(tr)}
                 disabled={busyId === tr.transfer_id}
-                class="cursor-pointer rounded-lg border border-slate-700 bg-slate-800 px-3 py-2 text-xs text-slate-200 hover:bg-slate-700 disabled:opacity-60"
+                class="flex cursor-pointer items-center gap-1.5 rounded-lg border border-white/[0.08] bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-300 transition hover:border-white/[0.16] hover:text-zinc-100 disabled:opacity-50"
               >
-                .cvault İndir
+                <Icon name="download" size={13} />
+                <span>.cvault</span>
               </button>
             </div>
           </div>

@@ -1,0 +1,9 @@
+target/
+.git/
+.dev-secrets*
+frontend/node_modules/
+frontend/.svelte-kit/
+frontend/build/
+docs/
+*.log
+*.tmp

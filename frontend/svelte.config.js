@@ -23,7 +23,11 @@ const config = {
           'ws://localhost',
           'wss://localhost',
           'http://localhost',
-          'https://localhost'
+          'https://localhost',
+          'ws://127.0.0.1',
+          'wss://127.0.0.1',
+          'http://127.0.0.1',
+          'https://127.0.0.1'
         ],
         'base-uri': ['self'],
         'form-action': ['self']

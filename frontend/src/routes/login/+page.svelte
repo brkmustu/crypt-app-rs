@@ -11,6 +11,7 @@
   import { vaultCrypto } from '$lib/crypto-bridge.js';
   import { isTauriRuntime } from '$lib/runtime.js';
   import { pushToast } from '$lib/toast.svelte.js';
+  import Icon from '$lib/components/Icon.svelte';
 
   let username = $state('');
   let password = $state('');
@@ -109,107 +110,116 @@
   }
 </script>
 
-<div class="relative flex min-h-screen items-center justify-center overflow-hidden px-4 py-12">
-  <div
-    class="absolute inset-0 bg-cover bg-center"
-    style="background-image: url('/login-wp.jpg');"
-  ></div>
-  <div class="absolute inset-0 bg-gradient-to-br from-slate-950/90 via-slate-900/80 to-indigo-950/70 backdrop-blur-[2px]"></div>
-
-  <div class="relative z-10 w-full max-w-md rounded-3xl border border-white/15 bg-slate-950/75 p-8 shadow-2xl backdrop-blur-xl">
-    <div class="mb-7 flex flex-col items-center text-center">
-      <div class="mb-4 flex h-14 w-14 items-center justify-center rounded-2xl border border-emerald-400/30 bg-emerald-500/15 text-2xl font-bold text-emerald-300 shadow-inner">
-        C
+<div class="flex min-h-screen flex-col items-center justify-center px-4 py-12">
+  <div class="w-full max-w-[400px]">
+    <!-- Brand Mark -->
+    <div class="mb-8 flex flex-col items-center text-center">
+      <div class="mb-4 flex h-12 w-12 items-center justify-center rounded-2xl border border-white/[0.1] bg-zinc-900/90 shadow-lg shadow-black/50">
+        <svg width="24" height="24" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+          <rect x="3" y="3" width="18" height="18" rx="5" stroke="rgba(255,255,255,0.28)" stroke-width="1.4" />
+          <rect x="6.5" y="6.5" width="11" height="11" rx="3" stroke="#34d399" stroke-width="1.4" />
+          <circle cx="12" cy="12" r="2" fill="#34d399" />
+        </svg>
       </div>
-      <h1 class="text-2xl font-semibold tracking-tight text-white">Crypt-App</h1>
-      <p class="mt-1 text-xs tracking-wide text-slate-300">
-        Zero-Knowledge Matruşka Kasa • ML-KEM-1024 + X25519 + Kaskad AEAD
+      <h1 class="text-xl font-semibold tracking-tight text-zinc-100">Crypt-App</h1>
+      <p class="mt-1.5 text-xs tracking-wide text-zinc-500">
+        Zero-Knowledge Matruşka Kasa • ML-KEM-1024 + X25519
       </p>
     </div>
 
-    <form class="space-y-4" onsubmit={handleSubmit}>
-      {#if tauriMode}
+    <!-- Minimalist Obsidian Card -->
+    <div class="rounded-2xl border border-white/[0.08] bg-zinc-900/60 p-7 shadow-2xl shadow-black/60 backdrop-blur-xl">
+      <form class="space-y-4" onsubmit={handleSubmit}>
+        {#if tauriMode}
+          <div>
+            <label for="serverUrl" class="mb-1.5 flex items-center gap-1.5 text-[11px] font-medium tracking-wider text-zinc-400 uppercase">
+              <Icon name="server" size={12} class="text-zinc-500" />
+              Relay Sunucu
+            </label>
+            <input
+              id="serverUrl"
+              type="url"
+              bind:value={serverUrl}
+              placeholder="https://vault.example.com"
+              disabled={loading || popLoading}
+              class="w-full rounded-xl border border-white/[0.09] bg-zinc-950/80 px-3.5 py-2.5 text-sm text-zinc-100 placeholder-zinc-600 transition outline-none focus:border-emerald-400/70 focus:bg-zinc-950"
+            />
+          </div>
+        {/if}
+
         <div>
-          <label for="serverUrl" class="mb-1.5 block text-xs font-medium tracking-wide text-slate-300 uppercase">
-            Relay Sunucu Adresi
+          <label for="username" class="mb-1.5 block text-[11px] font-medium tracking-wider text-zinc-400 uppercase">
+            Kullanıcı Adı
           </label>
           <input
-            id="serverUrl"
-            type="url"
-            bind:value={serverUrl}
-            placeholder="https://vault.example.com"
+            id="username"
+            type="text"
+            autocomplete="username"
+            bind:value={username}
+            placeholder="admin"
             disabled={loading || popLoading}
-            class="w-full rounded-xl border border-white/15 bg-white/10 px-4 py-2.5 text-sm text-white placeholder-slate-400 transition outline-none focus:border-emerald-400 focus:bg-white/15"
+            class="w-full rounded-xl border border-white/[0.09] bg-zinc-950/80 px-3.5 py-2.5 text-sm text-zinc-100 placeholder-zinc-600 transition outline-none focus:border-emerald-400/70 focus:bg-zinc-950"
           />
         </div>
-      {/if}
 
-      <div>
-        <label for="username" class="mb-1.5 block text-xs font-medium tracking-wide text-slate-300 uppercase">
-          Kullanıcı Adı
-        </label>
-        <input
-          id="username"
-          type="text"
-          autocomplete="username"
-          bind:value={username}
-          placeholder="admin"
-          disabled={loading || popLoading}
-          class="w-full rounded-xl border border-white/15 bg-white/10 px-4 py-3 text-sm text-white placeholder-slate-400 transition outline-none focus:border-emerald-400 focus:bg-white/15"
-        />
-      </div>
-
-      <div>
-        <label for="password" class="mb-1.5 block text-xs font-medium tracking-wide text-slate-300 uppercase">
-          Parola
-        </label>
-        <input
-          id="password"
-          type="password"
-          autocomplete="current-password"
-          bind:value={password}
-          placeholder="••••••••••••"
-          disabled={loading || popLoading}
-          class="w-full rounded-xl border border-white/15 bg-white/10 px-4 py-3 text-sm text-white placeholder-slate-400 transition outline-none focus:border-emerald-400 focus:bg-white/15"
-        />
-      </div>
-
-      {#if errorMsg}
-        <div class="rounded-xl border border-rose-500/40 bg-rose-950/60 px-3.5 py-2.5 text-xs text-rose-200">
-          {errorMsg}
+        <div>
+          <label for="password" class="mb-1.5 block text-[11px] font-medium tracking-wider text-zinc-400 uppercase">
+            Parola
+          </label>
+          <input
+            id="password"
+            type="password"
+            autocomplete="current-password"
+            bind:value={password}
+            placeholder="••••••••••••"
+            disabled={loading || popLoading}
+            class="w-full rounded-xl border border-white/[0.09] bg-zinc-950/80 px-3.5 py-2.5 text-sm text-zinc-100 placeholder-zinc-600 transition outline-none focus:border-emerald-400/70 focus:bg-zinc-950"
+          />
         </div>
-      {/if}
 
-      <button
-        type="submit"
-        disabled={loading || popLoading}
-        class="mt-2 w-full cursor-pointer rounded-xl bg-emerald-600 px-4 py-3 text-sm font-semibold text-white shadow-lg shadow-emerald-950/50 transition hover:bg-emerald-500 disabled:cursor-not-allowed disabled:opacity-60"
-      >
-        {loading ? 'Doğrulanıyor...' : 'Parola ile Giriş Yap'}
-      </button>
-    </form>
+        {#if errorMsg}
+          <div class="flex items-start gap-2 rounded-xl border border-rose-500/30 bg-rose-950/40 px-3 py-2.5 text-xs text-rose-200">
+            <Icon name="alert" size={14} class="mt-0.5 text-rose-400" />
+            <span>{errorMsg}</span>
+          </div>
+        {/if}
 
-    {#if savedDevice}
-      <div class="mt-5 rounded-2xl border border-sky-400/30 bg-sky-950/40 p-4">
-        <div class="flex items-center justify-between gap-2">
-          <span class="text-xs font-semibold text-sky-200">Kayıtlı Tarayıcı Cihazı Bulundu</span>
-          <span class="rounded-full bg-sky-500/20 px-2 py-0.5 font-mono text-[10px] text-sky-300">
-            {savedDevice.publicIdentity.device_id.slice(0, 14)}…
-          </span>
-        </div>
         <button
-          type="button"
-          onclick={handleDevicePopLogin}
+          type="submit"
           disabled={loading || popLoading}
-          class="mt-3 w-full cursor-pointer rounded-xl border border-sky-400/40 bg-sky-600/80 px-3 py-2.5 text-xs font-semibold text-white transition hover:bg-sky-500 disabled:opacity-60"
+          class="mt-1 flex w-full cursor-pointer items-center justify-center gap-2 rounded-xl bg-emerald-500 px-4 py-2.5 text-sm font-semibold text-zinc-950 transition hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-50"
         >
-          {popLoading ? 'Ed25519 İmzalanıyor...' : 'Şifresiz Ed25519 PoP ile Giriş Yap'}
+          <Icon name="lock" size={15} />
+          <span>{loading ? 'Doğrulanıyor...' : 'Parola ile Giriş'}</span>
         </button>
-      </div>
-    {/if}
+      </form>
 
-    <p class="mt-6 text-center text-[11px] text-slate-400">
-      Ed25519 (EdDSA) HttpOnly oturum çerezi • WebCrypto IndexedDB korumalı cihaz kimliği
+      {#if savedDevice}
+        <div class="mt-5 border-t border-white/[0.07] pt-5">
+          <div class="mb-3 flex items-center justify-between gap-2">
+            <span class="flex items-center gap-1.5 text-xs font-medium text-zinc-300">
+              <span class="h-1.5 w-1.5 rounded-full bg-emerald-400"></span>
+              Kayıtlı Cihaz Hazır
+            </span>
+            <span class="rounded-md border border-white/[0.08] bg-zinc-950 px-2 py-0.5 font-mono text-[10px] text-zinc-400 tabular-nums">
+              {savedDevice.publicIdentity.device_id.slice(0, 12)}…
+            </span>
+          </div>
+          <button
+            type="button"
+            onclick={handleDevicePopLogin}
+            disabled={loading || popLoading}
+            class="flex w-full cursor-pointer items-center justify-center gap-2 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3.5 py-2.5 text-xs font-semibold text-emerald-300 transition hover:bg-emerald-500/20 disabled:opacity-50"
+          >
+            <Icon name="key" size={14} />
+            <span>{popLoading ? 'Ed25519 İmzalanıyor...' : 'Şifresiz Ed25519 PoP Girişi'}</span>
+          </button>
+        </div>
+      {/if}
+    </div>
+
+    <p class="mt-6 text-center text-[11px] text-zinc-600">
+      Ed25519 (EdDSA) oturum • İstemci tarafı kaskad AEAD
     </p>
   </div>
 </div>

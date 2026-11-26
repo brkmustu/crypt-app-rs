@@ -1,0 +1,38 @@
+FROM rust:1-bookworm AS builder
+
+WORKDIR /app
+
+ENV CARGO_PROFILE_RELEASE_LTO=thin \
+    CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    pkg-config \
+    ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY Cargo.toml Cargo.lock ./
+COPY backend ./backend
+COPY crates ./crates
+COPY services ./services
+COPY src-tauri ./src-tauri
+
+RUN cargo build --locked --release -p key-gate -p jwt-validator -p vault-relay
+
+FROM debian:bookworm-slim AS runtime
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    curl \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd -g 10001 app \
+    && useradd -u 10001 -g 10001 -m -s /usr/sbin/nologin app \
+    && mkdir -p /secrets \
+    && chown 10001:10001 /secrets \
+    && chmod 700 /secrets
+
+COPY --from=builder /app/target/release/key-gate /usr/local/bin/key-gate
+COPY --from=builder /app/target/release/jwt-validator /usr/local/bin/jwt-validator
+COPY --from=builder /app/target/release/vault-relay /usr/local/bin/vault-relay
+
+USER 10001:10001
+WORKDIR /secrets

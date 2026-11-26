@@ -7,9 +7,9 @@ Bu doküman, `src-tauri/` + `crates/mobile-store/` + SvelteKit 2 arayüzünün A
 ## 1. Mimari Özet
 
 - **Kripto Çekirdeği (`vault-core`):** Tarayıcıda WASM Web Worker olarak çalışan tüm Matruşka (`MAX_VAULT_DEPTH = 16`), yan yana kasa, `256 KiB` parçalı dosya AEAD (`encrypt_file_chunks`), `ML-KEM-1024 + X25519`, `Ed25519` PoP ve `.cvault` paketleme işlemleri Tauri içinde **doğrudan yerel Rust (`tokio::task::spawn_blocking`)** üzerinde çalışır.
-- **Gömülü Çevrimdışı Depo (`crates/mobile-store`):** SQLite (`WAL` + `PRAGMA foreign_keys = ON` + `PRAGMA secure_delete = ON`) üzerinde `local_device_identities`, `local_vaults`, `local_chunks`, `trusted_devices`, `pending_outbox` ve kalıcı replay koruması (`seen_transfer_ids`) tablolarını yönetir.
-- **Anahtar Koruma Sınırı (`KeystoreProvider`):** Gizli cihaz kimliği (`encrypted_secret_blob`) ve Bearer JWT (`encrypted_access_token`) SQLite içinde `AES-256-GCM-SIV` (`crypt-app:mobile-store:v1:<purpose>:<user_id>`) ile şifrelenir. Varsayılan masaüstü/test sağlayıcısı `FileKeystoreProvider`'dır; üretim Android/iOS dağıtımlarında `KeystoreProvider` trait'i Android Keystore (`AES/GCM`) / iOS Keychain & Secure Enclave köprüsü ile değiştirilebilir.
-- **Kimlik Doğrulama & WebSocket (`Authorization: Bearer`):** Mobil/Tauri istemcisi `login(..., include_token: true)` ve `verifyDeviceChallenge` uç noktalarından dönen Ed25519 JWT'yi şifreli SQLite'da saklar ve `vault-relay` `/ws/vault/` bağlantısını çerezsiz/origin'siz `Authorization: Bearer <token>` başlığıyla `src-tauri/src/ws_bridge.rs` üzerinden kurar.
+- **Gömülü Çevrimdışı Depo (`crates/mobile-store`):** SQLite (`WAL` + `PRAGMA foreign_keys = ON` + `PRAGMA secure_delete = ON`) üzerinde `local_device_identities`, `user_id` kapsamlı bileşik PK'lı `local_vaults`, `local_chunks`, `trusted_devices`, `pending_outbox` ve kalıcı replay koruması (`seen_transfer_ids`) tablolarını yönetir.
+- **Anahtar Koruma Sınırı (`KeystoreProvider`):** Gizli cihaz kimliği (`encrypted_secret_blob`) ve Bearer JWT (`encrypted_access_token`) SQLite içinde `AES-256-GCM-SIV` (`crypt-app:mobile-store:v1:<purpose>:<user_id>`) ile şifrelenir. Varsayılan masaüstü/test sağlayıcısı `FileKeystoreProvider`'dır (Unix `0o700`/`0o600` + atomik `hard_link`/`create_new`); üretim Android/iOS dağıtımlarında `KeystoreProvider` trait'i Android Keystore (`AES/GCM`) / iOS Keychain & Secure Enclave köprüsü ile değiştirilebilir.
+- **Kimlik Doğrulama & WebSocket (`Authorization: Bearer`):** Mobil/Tauri istemcisi `login(..., include_token: true)` ve `verifyDeviceChallenge` uç noktalarından dönen Ed25519 JWT'yi şifreli SQLite'da saklar ve `vault-relay` `/ws/vault/` bağlantısını çerezsiz/origin'siz `Authorization: Bearer <token>` başlığıyla `src-tauri/src/ws_bridge.rs` (sıkı `wss://` veya loopback `ws://` doğrulaması, 64 KiB çerçeve sınırı) üzerinden kurar.
 
 ---
 
@@ -52,7 +52,7 @@ cargo tauri android build --aab
 ```
 
 > [!IMPORTANT]
-> Yerel geliştirme sırasında telefon/emülatörden sunucuya erişmek için giriş ekranındaki **Relay Sunucu Adresi** alanına HTTPS/WSS veya yerel ağ IP'nizi (örn. `https://192.168.1.50` veya Android emülatör için `http://10.0.2.2:8080`) girebilirsiniz.
+> Yerel geliştirme sırasında telefon/emülatörden Docker Compose sunucusuna (`http://localhost`) erişmek için giriş ekranındaki **Relay Sunucu** alanına HTTPS/WSS veya yerel ağ IP'nizi (örn. `https://192.168.1.50`, Android emülatör için `http://10.0.2.2`, masaüstü için `http://localhost`) girebilirsiniz. Üretim dağıtımında yalnızca TLS (`https://` / `wss://`) kullanın.
 
 ---
 
