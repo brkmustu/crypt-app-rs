@@ -991,43 +991,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a31eee39dddec8330830986fcd7625edb5a24ec90ea038215273bbc3adb08ac6"
 
 [[package]]
-name = "crypt-gate"
-version = "0.2.0"
-dependencies = [
- "actix-web",
- "iggy",
- "serde",
- "serde_json",
- "shared-auth",
- "shared-protocol",
- "thiserror",
- "tracing",
- "tracing-subscriber",
- "uuid",
-]
-
-[[package]]
-name = "crypt-processor"
-version = "0.2.0"
-dependencies = [
- "actix-web",
- "actix-ws",
- "backend",
- "futures-util",
- "iggy",
- "serde",
- "serde_json",
- "shared-auth",
- "shared-protocol",
- "thiserror",
- "tokio",
- "tracing",
- "tracing-subscriber",
- "uuid",
- "zeroize",
-]
-
-[[package]]
 name = "crypto-bigint"
 version = "0.7.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3858,9 +3821,9 @@ dependencies = [
 name = "shared-protocol"
 version = "0.2.0"
 dependencies = [
- "backend",
  "serde",
  "thiserror",
+ "vault-core",
  "zeroize",
 ]
 
@@ -4694,6 +4657,29 @@ dependencies = [
  "thiserror",
  "uuid",
  "x25519-dalek",
+ "zeroize",
+]
+
+[[package]]
+name = "vault-relay"
+version = "0.2.0"
+dependencies = [
+ "actix-web",
+ "actix-ws",
+ "base64 0.22.1",
+ "chrono",
+ "futures-util",
+ "iggy",
+ "serde",
+ "serde_json",
+ "shared-auth",
+ "shared-db",
+ "shared-protocol",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+ "vault-core",
  "zeroize",
 ]
 

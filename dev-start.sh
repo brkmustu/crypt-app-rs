@@ -67,18 +67,23 @@ export JWT_REVOCATION_FILE="${JWT_REVOCATION_FILE:-$SECRETS_DIR/revoked_jti.txt}
 export AUTH_USERS_FILE="${AUTH_USERS_FILE:-$SECRETS_DIR/users.json}"
 export ARGON2_MAX_CONCURRENCY="${ARGON2_MAX_CONCURRENCY:-4}"
 export CRYPT_KEYSTORE_PATH="${CRYPT_KEYSTORE_PATH:-$SECRETS_DIR/keystore.json}"
+export SCRAMDB_PASSWORD="${SCRAMDB_PASSWORD:-scramdb-dev-password}"
+export DATABASE_URL="${DATABASE_URL:-postgres://scramdb:${SCRAMDB_PASSWORD}@127.0.0.1:5432/scramdb}"
 export IGGY_CONNECTION_STRING="${IGGY_CONNECTION_STRING:-iggy+tcp://iggy:iggy@127.0.0.1:8090?reconnection_retries=unlimited&reconnection_interval=1s}"
+export IGGY_STREAM_NAME="${IGGY_STREAM_NAME:-vault-stream}"
+export IGGY_TRANSFERS_TOPIC="${IGGY_TRANSFERS_TOPIC:-vault-transfers}"
+export IGGY_SYNC_TOPIC="${IGGY_SYNC_TOPIC:-vault-sync}"
 export ALLOWED_ORIGINS="${ALLOWED_ORIGINS:-http://localhost,http://localhost:5173}"
 export COOKIE_SECURE="${COOKIE_SECURE:-false}"
 export RUST_LOG="${RUST_LOG:-info}"
 
-# Apache Iggy kontrolü (gerekirse docker compose ile başlat)
-if ! nc -z 127.0.0.1 8090 2>/dev/null; then
+# ScramDB + Apache Iggy kontrolü (gerekirse docker compose ile başlat)
+if ! nc -z 127.0.0.1 8090 2>/dev/null || ! nc -z 127.0.0.1 5432 2>/dev/null; then
     if command -v docker >/dev/null 2>&1; then
-        echo -e "${BLUE}Apache Iggy (127.0.0.1:8090) başlatılıyor...${NC}"
-        docker compose -f "$PROJECT_ROOT/docker-compose.yml" up -d iggy
+        echo -e "${BLUE}ScramDB (:5432) ve Apache Iggy (:8090) başlatılıyor...${NC}"
+        docker compose -f "$PROJECT_ROOT/docker-compose.yml" up -d scramdb iggy
         for _ in $(seq 1 30); do
-            if nc -z 127.0.0.1 8090 2>/dev/null; then
+            if nc -z 127.0.0.1 8090 2>/dev/null && nc -z 127.0.0.1 5432 2>/dev/null; then
                 break
             fi
             sleep 1
@@ -86,12 +91,12 @@ if ! nc -z 127.0.0.1 8090 2>/dev/null; then
     fi
 fi
 
-if ! nc -z 127.0.0.1 8090 2>/dev/null; then
-    echo -e "${RED}Apache Iggy 127.0.0.1:8090 üzerinde erişilebilir değil!${NC}"
-    echo "Lütfen 'docker compose up -d iggy' veya yerel Iggy sunucusunu başlatın."
+if ! nc -z 127.0.0.1 8090 2>/dev/null || ! nc -z 127.0.0.1 5432 2>/dev/null; then
+    echo -e "${RED}ScramDB (127.0.0.1:5432) veya Apache Iggy (127.0.0.1:8090) erişilebilir değil!${NC}"
+    echo "Lütfen 'docker compose up -d scramdb iggy' çalıştırın."
     exit 1
 fi
-echo -e "${GREEN}Apache Iggy hazır!${NC}"
+echo -e "${GREEN}ScramDB ve Apache Iggy hazır!${NC}"
 
 wait_health() {
     local url=$1
@@ -115,16 +120,12 @@ echo $! > "$PID_DIR/key-gate.pid"
 cargo run --locked -p jwt-validator &
 echo $! > "$PID_DIR/jwt-validator.pid"
 
-cargo run --locked -p crypt-gate &
-echo $! > "$PID_DIR/crypt-gate.pid"
-
-cargo run --locked -p crypt-processor &
-echo $! > "$PID_DIR/crypt-processor.pid"
+cargo run --locked -p vault-relay &
+echo $! > "$PID_DIR/vault-relay.pid"
 
 wait_health "http://127.0.0.1:8082/health" "key-gate"
 wait_health "http://127.0.0.1:8084/health" "jwt-validator"
-wait_health "http://127.0.0.1:8081/health" "crypt-gate"
-wait_health "http://127.0.0.1:8083/health" "crypt-processor"
+wait_health "http://127.0.0.1:8085/health" "vault-relay"
 
 echo -e "${BLUE}SvelteKit frontend başlatılıyor...${NC}"
 (cd "$PROJECT_ROOT/frontend" && pnpm install --frozen-lockfile && exec pnpm dev) &
@@ -142,7 +143,6 @@ echo "  Proxy (Nginx):     http://localhost"
 echo "  Frontend:          http://localhost:5173"
 echo "  key-gate:          http://127.0.0.1:8082"
 echo "  jwt-validator:     http://127.0.0.1:8084"
-echo "  crypt-gate:        http://127.0.0.1:8081"
-echo "  crypt-processor:   http://127.0.0.1:8083"
+echo "  vault-relay:       http://127.0.0.1:8085"
 
 wait

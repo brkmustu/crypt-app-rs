@@ -280,19 +280,18 @@ pub fn seal_transfer(
     })
 }
 
-/// Strictly verify sender signature, metadata, expiry, and hash BEFORE decapsulating and decrypting.
-pub fn open_transfer(
-    recipient: &DeviceIdentity,
+/// Zero-knowledge relay / recipient verification of sender signature, metadata, TTL, and ciphertext SHA-256
+/// without requiring recipient private keys.
+pub fn verify_transfer_envelope_signature(
+    envelope: &TransferEnvelope,
     sender_pub: &DevicePublicIdentity,
     expected_user_id: &str,
-    envelope: &TransferEnvelope,
     now_ts: i64,
-) -> Result<Zeroizing<Vec<u8>>, VaultError> {
+) -> Result<(), VaultError> {
     if envelope.version != TRANSFER_VERSION
         || envelope.suite != TRANSFER_CRYPTO_SUITE
         || envelope.user_id != expected_user_id
         || envelope.sender_device_id != sender_pub.device_id
-        || envelope.recipient_device_id != recipient.device_id
         || envelope.expires_at < envelope.created_at
         || now_ts > envelope.expires_at
         || now_ts.saturating_add(MAX_CLOCK_SKEW_SECS) < envelope.created_at
@@ -342,6 +341,26 @@ pub fn open_transfer(
     if sha256_hex(&ciphertext) != envelope.ciphertext_sha256 {
         return Err(VaultError::TransferVerifyFailed);
     }
+
+    Ok(())
+}
+
+/// Strictly verify sender signature, metadata, expiry, and hash BEFORE decapsulating and decrypting.
+pub fn open_transfer(
+    recipient: &DeviceIdentity,
+    sender_pub: &DevicePublicIdentity,
+    expected_user_id: &str,
+    envelope: &TransferEnvelope,
+    now_ts: i64,
+) -> Result<Zeroizing<Vec<u8>>, VaultError> {
+    if envelope.recipient_device_id != recipient.device_id {
+        return Err(VaultError::TransferVerifyFailed);
+    }
+    verify_transfer_envelope_signature(envelope, sender_pub, expected_user_id, now_ts)?;
+
+    let ciphertext = BASE64
+        .decode(&envelope.ciphertext_b64)
+        .map_err(|_| VaultError::TransferVerifyFailed)?;
 
     let kem_ct_vec = BASE64
         .decode(&envelope.kem_ciphertext_b64)

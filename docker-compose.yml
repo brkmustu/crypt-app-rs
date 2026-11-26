@@ -9,7 +9,7 @@ services:
     environment:
       SCRAMDB_INITIAL_PASSWORD: ${SCRAMDB_PASSWORD:-scramdb-dev-password}
     ports:
-      - "127.0.0.1:5432:5432"
+      - "127.0.0.1:${SCRAMDB_PORT:-5432}:5432"
     volumes:
       - scramdb_data:/var/lib/scramdb
 
@@ -20,8 +20,8 @@ services:
     security_opt:
       - seccomp:unconfined
     ports:
-      - "127.0.0.1:8090:8090"
-      - "127.0.0.1:3000:3000"
+      - "127.0.0.1:${IGGY_TCP_PORT:-8090}:8090"
+      - "127.0.0.1:${IGGY_HTTP_PORT:-3000}:3000"
     environment:
       IGGY_ROOT_USERNAME: ${IGGY_ROOT_USERNAME:-iggy}
       IGGY_ROOT_PASSWORD: ${IGGY_ROOT_PASSWORD:-iggy}

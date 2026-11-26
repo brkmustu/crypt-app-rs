@@ -75,6 +75,44 @@ pub struct AuthChallengeRecord {
     pub expires_at: i64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EncryptedVaultRecord {
+    pub vault_id: String,
+    pub user_id: String,
+    pub parent_vault_id: Option<String>,
+    pub revision: i64,
+    pub vault_blob_json: String,
+    pub updated_by_device_id: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub deleted_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EncryptedChunkRecord {
+    pub user_id: String,
+    pub blob_id: String,
+    pub vault_id: String,
+    pub file_id: String,
+    pub chunk_index: i32,
+    pub chunk_json: String,
+    pub size_bytes: i64,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TransferMailboxRecord {
+    pub transfer_id: String,
+    pub user_id: String,
+    pub sender_device_id: String,
+    pub recipient_device_id: String,
+    pub mode: String,
+    pub envelope_sha256: String,
+    pub envelope_json: String,
+    pub created_at: i64,
+    pub expires_at: i64,
+}
+
 /// Persistent ScramDB (PostgreSQL wire protocol v3) data access layer.
 #[derive(Clone)]
 pub struct DbStore {
@@ -121,7 +159,7 @@ impl DbStore {
     /// Execute each DDL statement individually with safe handling for concurrent boot races
     /// (`pg_type_typname_nsp_index` duplicate catalog error when multiple services start together).
     pub async fn init_schema(&self) -> Result<(), DbError> {
-        let tables: [(&str, &str); 4] = [
+        let tables: [(&str, &str); 8] = [
             (
                 "users",
                 "CREATE TABLE IF NOT EXISTS users (
@@ -164,6 +202,55 @@ impl DbStore {
                     created_at BIGINT NOT NULL,
                     expires_at BIGINT NOT NULL,
                     used_at BIGINT
+                )",
+            ),
+            (
+                "encrypted_vaults",
+                "CREATE TABLE IF NOT EXISTS encrypted_vaults (
+                    vault_id TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL,
+                    parent_vault_id TEXT,
+                    revision BIGINT NOT NULL,
+                    vault_blob_json TEXT NOT NULL,
+                    updated_by_device_id TEXT NOT NULL,
+                    created_at BIGINT NOT NULL,
+                    updated_at BIGINT NOT NULL,
+                    deleted_at BIGINT
+                )",
+            ),
+            (
+                "encrypted_chunks",
+                "CREATE TABLE IF NOT EXISTS encrypted_chunks (
+                    user_id TEXT NOT NULL,
+                    blob_id TEXT NOT NULL,
+                    vault_id TEXT NOT NULL,
+                    file_id TEXT NOT NULL,
+                    chunk_index INTEGER NOT NULL,
+                    chunk_json TEXT NOT NULL,
+                    size_bytes BIGINT NOT NULL,
+                    created_at BIGINT NOT NULL,
+                    PRIMARY KEY (user_id, blob_id)
+                )",
+            ),
+            (
+                "transfer_mailbox",
+                "CREATE TABLE IF NOT EXISTS transfer_mailbox (
+                    transfer_id TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL,
+                    sender_device_id TEXT NOT NULL,
+                    recipient_device_id TEXT NOT NULL,
+                    mode TEXT NOT NULL,
+                    envelope_sha256 TEXT NOT NULL,
+                    envelope_json TEXT NOT NULL,
+                    created_at BIGINT NOT NULL,
+                    expires_at BIGINT NOT NULL
+                )",
+            ),
+            (
+                "seen_transfers",
+                "CREATE TABLE IF NOT EXISTS seen_transfers (
+                    transfer_id TEXT PRIMARY KEY,
+                    expires_at BIGINT NOT NULL
                 )",
             ),
         ];
@@ -462,6 +549,404 @@ impl DbStore {
             None => Ok(None),
         }
     }
+
+    pub async fn upsert_encrypted_vault(
+        &self,
+        rec: &EncryptedVaultRecord,
+        expected_revision: Option<i64>,
+    ) -> Result<EncryptedVaultRecord, DbError> {
+        let existing = sqlx::query(
+            "SELECT user_id, revision, created_at FROM encrypted_vaults WHERE vault_id = $1",
+        )
+        .bind(&rec.vault_id)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        match existing {
+            None => {
+                if !matches!(expected_revision, None | Some(0)) || rec.revision != 1 {
+                    return Err(DbError::Conflict(
+                        "New vault must start at revision 1 with expected_revision 0/none"
+                            .to_string(),
+                    ));
+                }
+
+                sqlx::query(
+                    "INSERT INTO encrypted_vaults (
+                        vault_id, user_id, parent_vault_id, revision, vault_blob_json,
+                        updated_by_device_id, created_at, updated_at, deleted_at
+                     ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NULL)",
+                )
+                .bind(&rec.vault_id)
+                .bind(&rec.user_id)
+                .bind(&rec.parent_vault_id)
+                .bind(rec.revision)
+                .bind(&rec.vault_blob_json)
+                .bind(&rec.updated_by_device_id)
+                .bind(rec.created_at)
+                .bind(rec.updated_at)
+                .execute(&self.pool)
+                .await?;
+
+                Ok(rec.clone())
+            }
+            Some(row) => {
+                let owner: String = row.try_get("user_id")?;
+                if owner != rec.user_id {
+                    return Err(DbError::NotFound);
+                }
+                let current_rev: i64 = row.try_get("revision")?;
+                let created_at: i64 = row.try_get("created_at")?;
+                if expected_revision != Some(current_rev) || rec.revision != current_rev + 1 {
+                    return Err(DbError::Conflict(format!(
+                        "Vault revision conflict: expected {current_rev}, next {}",
+                        current_rev + 1
+                    )));
+                }
+
+                sqlx::query(
+                    "UPDATE encrypted_vaults
+                     SET parent_vault_id = $1, revision = $2, vault_blob_json = $3,
+                         updated_by_device_id = $4, updated_at = $5, deleted_at = NULL
+                     WHERE vault_id = $6 AND user_id = $7 AND revision = $8",
+                )
+                .bind(&rec.parent_vault_id)
+                .bind(rec.revision)
+                .bind(&rec.vault_blob_json)
+                .bind(&rec.updated_by_device_id)
+                .bind(rec.updated_at)
+                .bind(&rec.vault_id)
+                .bind(&rec.user_id)
+                .bind(current_rev)
+                .execute(&self.pool)
+                .await?;
+
+                let mut saved = rec.clone();
+                saved.created_at = created_at;
+                saved.deleted_at = None;
+                Ok(saved)
+            }
+        }
+    }
+
+    pub async fn get_encrypted_vault(
+        &self,
+        user_id: &str,
+        vault_id: &str,
+    ) -> Result<Option<EncryptedVaultRecord>, DbError> {
+        let row = sqlx::query(
+            "SELECT vault_id, user_id, parent_vault_id, revision, vault_blob_json,
+                    updated_by_device_id, created_at, updated_at, deleted_at
+             FROM encrypted_vaults WHERE vault_id = $1 AND user_id = $2",
+        )
+        .bind(vault_id)
+        .bind(user_id)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        match row {
+            Some(r) => Ok(Some(decode_vault_row(&r)?)),
+            None => Ok(None),
+        }
+    }
+
+    pub async fn list_encrypted_vaults(
+        &self,
+        user_id: &str,
+        since_ts: Option<i64>,
+    ) -> Result<Vec<EncryptedVaultRecord>, DbError> {
+        let rows = match since_ts {
+            Some(since) => {
+                sqlx::query(
+                    "SELECT vault_id, user_id, parent_vault_id, revision, vault_blob_json,
+                            updated_by_device_id, created_at, updated_at, deleted_at
+                     FROM encrypted_vaults
+                     WHERE user_id = $1 AND updated_at >= $2
+                     ORDER BY updated_at ASC",
+                )
+                .bind(user_id)
+                .bind(since)
+                .fetch_all(&self.pool)
+                .await?
+            }
+            None => {
+                sqlx::query(
+                    "SELECT vault_id, user_id, parent_vault_id, revision, vault_blob_json,
+                            updated_by_device_id, created_at, updated_at, deleted_at
+                     FROM encrypted_vaults
+                     WHERE user_id = $1
+                     ORDER BY updated_at ASC",
+                )
+                .bind(user_id)
+                .fetch_all(&self.pool)
+                .await?
+            }
+        };
+
+        let mut vaults = Vec::with_capacity(rows.len());
+        for r in &rows {
+            vaults.push(decode_vault_row(r)?);
+        }
+        Ok(vaults)
+    }
+
+    pub async fn soft_delete_encrypted_vault(
+        &self,
+        user_id: &str,
+        vault_id: &str,
+        device_id: &str,
+        now_ts: i64,
+    ) -> Result<Option<i64>, DbError> {
+        let row = sqlx::query(
+            "SELECT revision FROM encrypted_vaults
+             WHERE vault_id = $1 AND user_id = $2 AND deleted_at IS NULL",
+        )
+        .bind(vault_id)
+        .bind(user_id)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        let Some(r) = row else {
+            return Ok(None);
+        };
+        let current_rev: i64 = r.try_get("revision")?;
+        let new_rev = current_rev + 1;
+
+        let res = sqlx::query(
+            "UPDATE encrypted_vaults
+             SET revision = $1, deleted_at = $2, updated_at = $2, updated_by_device_id = $3
+             WHERE vault_id = $4 AND user_id = $5 AND revision = $6 AND deleted_at IS NULL",
+        )
+        .bind(new_rev)
+        .bind(now_ts)
+        .bind(device_id)
+        .bind(vault_id)
+        .bind(user_id)
+        .bind(current_rev)
+        .execute(&self.pool)
+        .await?;
+
+        if res.rows_affected() == 1 {
+            Ok(Some(new_rev))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub async fn put_encrypted_chunk(&self, rec: &EncryptedChunkRecord) -> Result<(), DbError> {
+        let existing = sqlx::query(
+            "SELECT vault_id, file_id FROM encrypted_chunks WHERE user_id = $1 AND blob_id = $2",
+        )
+        .bind(&rec.user_id)
+        .bind(&rec.blob_id)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        if let Some(row) = existing {
+            let vault_id: String = row.try_get("vault_id")?;
+            let file_id: String = row.try_get("file_id")?;
+            if vault_id == rec.vault_id && file_id == rec.file_id {
+                return Ok(());
+            }
+            return Err(DbError::Conflict(
+                "Chunk blob_id already exists under a different vault/file".to_string(),
+            ));
+        }
+
+        sqlx::query(
+            "INSERT INTO encrypted_chunks (
+                user_id, blob_id, vault_id, file_id, chunk_index, chunk_json, size_bytes, created_at
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+        )
+        .bind(&rec.user_id)
+        .bind(&rec.blob_id)
+        .bind(&rec.vault_id)
+        .bind(&rec.file_id)
+        .bind(rec.chunk_index)
+        .bind(&rec.chunk_json)
+        .bind(rec.size_bytes)
+        .bind(rec.created_at)
+        .execute(&self.pool)
+        .await?;
+
+        Ok(())
+    }
+
+    pub async fn get_encrypted_chunk(
+        &self,
+        user_id: &str,
+        blob_id: &str,
+    ) -> Result<Option<EncryptedChunkRecord>, DbError> {
+        let row = sqlx::query(
+            "SELECT user_id, blob_id, vault_id, file_id, chunk_index, chunk_json, size_bytes, created_at
+             FROM encrypted_chunks WHERE user_id = $1 AND blob_id = $2",
+        )
+        .bind(user_id)
+        .bind(blob_id)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        match row {
+            Some(r) => Ok(Some(EncryptedChunkRecord {
+                user_id: r.try_get("user_id")?,
+                blob_id: r.try_get("blob_id")?,
+                vault_id: r.try_get("vault_id")?,
+                file_id: r.try_get("file_id")?,
+                chunk_index: r.try_get("chunk_index")?,
+                chunk_json: r.try_get("chunk_json")?,
+                size_bytes: r.try_get("size_bytes")?,
+                created_at: r.try_get("created_at")?,
+            })),
+            None => Ok(None),
+        }
+    }
+
+    pub async fn enqueue_transfer(
+        &self,
+        rec: &TransferMailboxRecord,
+        now_ts: i64,
+    ) -> Result<(), DbError> {
+        sqlx::query("DELETE FROM transfer_mailbox WHERE expires_at < $1")
+            .bind(now_ts)
+            .execute(&self.pool)
+            .await?;
+        sqlx::query("DELETE FROM seen_transfers WHERE expires_at < $1")
+            .bind(now_ts)
+            .execute(&self.pool)
+            .await?;
+
+        let seen = sqlx::query("SELECT transfer_id FROM seen_transfers WHERE transfer_id = $1")
+            .bind(&rec.transfer_id)
+            .fetch_optional(&self.pool)
+            .await?;
+        if seen.is_some() {
+            return Err(DbError::Conflict("Duplicate transfer_id replay rejected".to_string()));
+        }
+
+        sqlx::query("INSERT INTO seen_transfers (transfer_id, expires_at) VALUES ($1, $2)")
+            .bind(&rec.transfer_id)
+            .bind(rec.expires_at)
+            .execute(&self.pool)
+            .await?;
+
+        sqlx::query(
+            "INSERT INTO transfer_mailbox (
+                transfer_id, user_id, sender_device_id, recipient_device_id,
+                mode, envelope_sha256, envelope_json, created_at, expires_at
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+        )
+        .bind(&rec.transfer_id)
+        .bind(&rec.user_id)
+        .bind(&rec.sender_device_id)
+        .bind(&rec.recipient_device_id)
+        .bind(&rec.mode)
+        .bind(&rec.envelope_sha256)
+        .bind(&rec.envelope_json)
+        .bind(rec.created_at)
+        .bind(rec.expires_at)
+        .execute(&self.pool)
+        .await?;
+
+        Ok(())
+    }
+
+    pub async fn list_pending_transfers(
+        &self,
+        user_id: &str,
+        recipient_device_id: &str,
+        now_ts: i64,
+    ) -> Result<Vec<TransferMailboxRecord>, DbError> {
+        let rows = sqlx::query(
+            "SELECT transfer_id, user_id, sender_device_id, recipient_device_id,
+                    mode, envelope_sha256, envelope_json, created_at, expires_at
+             FROM transfer_mailbox
+             WHERE user_id = $1 AND recipient_device_id = $2 AND expires_at >= $3
+             ORDER BY created_at ASC",
+        )
+        .bind(user_id)
+        .bind(recipient_device_id)
+        .bind(now_ts)
+        .fetch_all(&self.pool)
+        .await?;
+
+        let mut list = Vec::with_capacity(rows.len());
+        for r in &rows {
+            list.push(decode_mailbox_row(r)?);
+        }
+        Ok(list)
+    }
+
+    pub async fn get_pending_transfer(
+        &self,
+        user_id: &str,
+        recipient_device_id: &str,
+        transfer_id: &str,
+        now_ts: i64,
+    ) -> Result<Option<TransferMailboxRecord>, DbError> {
+        let row = sqlx::query(
+            "SELECT transfer_id, user_id, sender_device_id, recipient_device_id,
+                    mode, envelope_sha256, envelope_json, created_at, expires_at
+             FROM transfer_mailbox
+             WHERE transfer_id = $1 AND user_id = $2 AND recipient_device_id = $3 AND expires_at >= $4",
+        )
+        .bind(transfer_id)
+        .bind(user_id)
+        .bind(recipient_device_id)
+        .bind(now_ts)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        match row {
+            Some(r) => Ok(Some(decode_mailbox_row(&r)?)),
+            None => Ok(None),
+        }
+    }
+
+    pub async fn purge_transfer_on_ack(
+        &self,
+        user_id: &str,
+        recipient_device_id: &str,
+        transfer_id: &str,
+    ) -> Result<bool, DbError> {
+        let res = sqlx::query(
+            "DELETE FROM transfer_mailbox
+             WHERE transfer_id = $1 AND user_id = $2 AND recipient_device_id = $3",
+        )
+        .bind(transfer_id)
+        .bind(user_id)
+        .bind(recipient_device_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected() == 1)
+    }
+}
+
+fn decode_vault_row(row: &PgRow) -> Result<EncryptedVaultRecord, DbError> {
+    Ok(EncryptedVaultRecord {
+        vault_id: row.try_get("vault_id")?,
+        user_id: row.try_get("user_id")?,
+        parent_vault_id: row.try_get("parent_vault_id")?,
+        revision: row.try_get("revision")?,
+        vault_blob_json: row.try_get("vault_blob_json")?,
+        updated_by_device_id: row.try_get("updated_by_device_id")?,
+        created_at: row.try_get("created_at")?,
+        updated_at: row.try_get("updated_at")?,
+        deleted_at: row.try_get("deleted_at")?,
+    })
+}
+
+fn decode_mailbox_row(row: &PgRow) -> Result<TransferMailboxRecord, DbError> {
+    Ok(TransferMailboxRecord {
+        transfer_id: row.try_get("transfer_id")?,
+        user_id: row.try_get("user_id")?,
+        sender_device_id: row.try_get("sender_device_id")?,
+        recipient_device_id: row.try_get("recipient_device_id")?,
+        mode: row.try_get("mode")?,
+        envelope_sha256: row.try_get("envelope_sha256")?,
+        envelope_json: row.try_get("envelope_json")?,
+        created_at: row.try_get("created_at")?,
+        expires_at: row.try_get("expires_at")?,
+    })
 }
 
 fn decode_device_row(row: &PgRow) -> Result<DeviceRecord, DbError> {

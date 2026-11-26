@@ -6,10 +6,9 @@ members = [
     "crates/shared-db",
     "crates/shared-protocol",
     "crates/vault-core",
-    "services/crypt-gate",
-    "services/crypt-processor",
     "services/jwt-validator",
     "services/key-gate",
+    "services/vault-relay",
 ]
 
 [workspace.package]
