@@ -3,12 +3,14 @@
   import { goto } from '$app/navigation';
   import {
     fetchMe,
+    hydrateBearerToken,
     listDevices,
     listPendingTransfers,
     listVaults,
     logout
   } from '$lib/api.js';
-  import { loadDeviceIdentity } from '$lib/device-store.js';
+  import { cacheVault, listCachedVaults, loadDeviceIdentity } from '$lib/device-store.js';
+  import { getPlatformInfo } from '$lib/runtime.js';
   import { createVaultSocket } from '$lib/ws.js';
   import { pushToast } from '$lib/toast.svelte.js';
   import VaultExplorer from '$lib/components/VaultExplorer.svelte';
@@ -26,6 +28,7 @@
   let devices = $state([]);
   let serverVaults = $state([]);
   let pendingTransfers = $state([]);
+  let platformInfo = $state({ runtime: 'web', platform: 'web', sqliteOffline: false });
 
   let lockVaultsFn = () => {};
   let autoLockTimer = null;
@@ -87,9 +90,32 @@
       return;
     }
     try {
-      serverVaults = await listVaults();
+      const remote = await listVaults();
+      serverVaults = remote;
+      for (const rec of remote) {
+        if (rec?.vault) {
+          await cacheVault(
+            session.username,
+            rec.vault,
+            rec.updated_by_device_id || session.device_id,
+            rec.updated_at || null,
+            rec.deleted_at || null,
+            'synced'
+          );
+        }
+      }
     } catch {
-      serverVaults = [];
+      const cached = await listCachedVaults(session.username, true);
+      if (cached.length > 0) {
+        serverVaults = cached;
+        pushToast(
+          'info',
+          'Çevrimdışı Önbellek Aktif',
+          'Sunucuya ulaşılamadığı için SQLite yerel kasa önbelleği gösteriliyor.'
+        );
+      } else {
+        serverVaults = [];
+      }
     }
   }
 
@@ -106,11 +132,13 @@
   }
 
   async function reloadSessionAndData() {
+    platformInfo = await getPlatformInfo();
     const me = await fetchMe();
     if (!me) {
       await goto('/login');
       return;
     }
+    await hydrateBearerToken(me.username);
     session = me;
     localDevice = await loadDeviceIdentity(me.username);
     await refreshDevices();
@@ -145,7 +173,7 @@
     lockVaultsFn();
     socket.disconnect();
     try {
-      await logout();
+      await logout(session?.username || null);
       pushToast('info', 'Çıkış Yapıldı', 'Oturum ve jti anahtarı iptal edildi.');
     } catch (err) {
       pushToast('warn', 'Çıkış Uyarısı', err?.message || 'Sunucu çıkış onayı alınamadı.');
@@ -190,6 +218,12 @@
             {:else}
               <span class="text-amber-300">Cihazsız Parola Oturumu (Kasa erişimi için cihaz bağlayın)</span>
             {/if}
+            •
+            <span class="font-mono text-slate-300">
+              {platformInfo.runtime === 'tauri'
+                ? `Native Rust + SQLite (${platformInfo.platform})`
+                : 'Web WASM Worker'}
+            </span>
           </p>
         </div>
 

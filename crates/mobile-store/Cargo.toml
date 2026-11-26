@@ -1,0 +1,25 @@
+[package]
+name = "mobile-store"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+aes-gcm-siv.workspace = true
+base64.workspace = true
+chrono.workspace = true
+getrandom.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite"] }
+thiserror.workspace = true
+tokio.workspace = true
+uuid.workspace = true
+vault-core.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+futures-util.workspace = true
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+shared-protocol.workspace = true
+tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }

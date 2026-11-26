@@ -1,4 +1,38 @@
 import { getApiBase } from './config.js';
+import { loadSessionToken, saveSessionToken } from './device-store.js';
+import { isTauriRuntime } from './runtime.js';
+
+let bearerToken = '';
+
+export function getBearerToken() {
+  return bearerToken;
+}
+
+export async function setBearerToken(token, userId = null) {
+  bearerToken = (token || '').trim();
+  if (userId) {
+    await saveSessionToken(userId, bearerToken || null);
+  }
+}
+
+export async function hydrateBearerToken(userId) {
+  if (!isTauriRuntime() || !userId || bearerToken) {
+    return bearerToken;
+  }
+  const stored = await loadSessionToken(userId);
+  if (stored) {
+    bearerToken = stored;
+  }
+  return bearerToken;
+}
+
+function buildAuthHeaders(extra = {}) {
+  const headers = { ...extra };
+  if (bearerToken) {
+    headers.Authorization = `Bearer ${bearerToken}`;
+  }
+  return headers;
+}
 
 async function parseError(response, fallback) {
   try {
@@ -15,7 +49,7 @@ async function requestJson(path, options = {}, fallbackError = 'İstek başarıs
     ...options,
     headers: {
       ...(options.body ? { 'Content-Type': 'application/json' } : {}),
-      ...(options.headers || {})
+      ...buildAuthHeaders(options.headers || {})
     }
   });
 
@@ -34,7 +68,8 @@ async function requestJson(path, options = {}, fallbackError = 'İstek başarıs
 // --- Authentication & Session ---
 
 export async function login(username, password, opts = {}) {
-  return requestJson(
+  const includeToken = Boolean(opts.includeToken || isTauriRuntime());
+  const data = await requestJson(
     '/api/auth/login',
     {
       method: 'POST',
@@ -42,18 +77,25 @@ export async function login(username, password, opts = {}) {
         username,
         password,
         ...(opts.deviceId ? { device_id: opts.deviceId } : {}),
-        ...(opts.includeToken ? { include_token: true } : {})
+        ...(includeToken ? { include_token: true } : {})
       })
     },
     'Giriş başarısız'
   );
+  if (data?.access_token) {
+    await setBearerToken(data.access_token, data.username || username);
+  }
+  return data;
 }
 
-export async function logout() {
+export async function logout(userId = null) {
   const response = await fetch(`${getApiBase()}/api/auth/logout`, {
     method: 'POST',
-    credentials: 'include'
+    credentials: 'include',
+    headers: buildAuthHeaders()
   });
+
+  await setBearerToken('', userId);
 
   if (!response.ok && response.status !== 401) {
     throw new Error(await parseError(response, 'Çıkış yapılamadı'));
@@ -63,7 +105,8 @@ export async function logout() {
 export async function fetchMe() {
   const response = await fetch(`${getApiBase()}/api/auth/me`, {
     method: 'GET',
-    credentials: 'include'
+    credentials: 'include',
+    headers: buildAuthHeaders()
   });
 
   if (response.status === 401) {
@@ -132,7 +175,7 @@ export async function requestDeviceChallenge(username, deviceId) {
 }
 
 export async function verifyDeviceChallenge({ username, deviceId, challengeId, signatureB64 }) {
-  return requestJson(
+  const data = await requestJson(
     '/api/auth/device-auth/verify',
     {
       method: 'POST',
@@ -145,6 +188,10 @@ export async function verifyDeviceChallenge({ username, deviceId, challengeId, s
     },
     'Cihaz PoP doğrulaması başarısız'
   );
+  if (data?.access_token) {
+    await setBearerToken(data.access_token, data.username || username);
+  }
+  return data;
 }
 
 // --- Persistent Zero-Knowledge Vault Sync ---

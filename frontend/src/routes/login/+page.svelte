@@ -1,20 +1,32 @@
 <script>
+  import { onMount } from 'svelte';
   import { goto } from '$app/navigation';
   import {
     login,
     requestDeviceChallenge,
     verifyDeviceChallenge
   } from '$lib/api.js';
+  import { getServerUrlOverride, setServerUrlOverride } from '$lib/config.js';
   import { loadDeviceIdentity } from '$lib/device-store.js';
   import { vaultCrypto } from '$lib/crypto-bridge.js';
+  import { isTauriRuntime } from '$lib/runtime.js';
   import { pushToast } from '$lib/toast.svelte.js';
 
   let username = $state('');
   let password = $state('');
+  let serverUrl = $state('');
+  let tauriMode = $state(false);
   let loading = $state(false);
   let popLoading = $state(false);
   let errorMsg = $state('');
   let savedDevice = $state(null);
+
+  onMount(() => {
+    tauriMode = isTauriRuntime();
+    if (tauriMode) {
+      serverUrl = getServerUrlOverride();
+    }
+  });
 
   $effect(() => {
     const u = username.trim();
@@ -44,6 +56,9 @@
 
     loading = true;
     try {
+      if (tauriMode) {
+        setServerUrlOverride(serverUrl);
+      }
       await login(username.trim(), password);
       pushToast('success', 'Giriş Başarılı', 'Güvenli oturum başlatıldı.');
       await goto('/');
@@ -62,6 +77,9 @@
 
     popLoading = true;
     try {
+      if (tauriMode) {
+        setServerUrlOverride(serverUrl);
+      }
       const ch = await requestDeviceChallenge(u, savedDevice.publicIdentity.device_id);
       const signatureB64 = await vaultCrypto.signAuthChallenge(
         savedDevice.secretJson,
@@ -108,6 +126,22 @@
     </div>
 
     <form class="space-y-4" onsubmit={handleSubmit}>
+      {#if tauriMode}
+        <div>
+          <label for="serverUrl" class="mb-1.5 block text-xs font-medium tracking-wide text-slate-300 uppercase">
+            Relay Sunucu Adresi
+          </label>
+          <input
+            id="serverUrl"
+            type="url"
+            bind:value={serverUrl}
+            placeholder="https://vault.example.com"
+            disabled={loading || popLoading}
+            class="w-full rounded-xl border border-white/15 bg-white/10 px-4 py-2.5 text-sm text-white placeholder-slate-400 transition outline-none focus:border-emerald-400 focus:bg-white/15"
+          />
+        </div>
+      {/if}
+
       <div>
         <label for="username" class="mb-1.5 block text-xs font-medium tracking-wide text-slate-300 uppercase">
           Kullanıcı Adı

@@ -1,4 +1,5 @@
 <script>
+  import { onMount } from 'svelte';
   import { toString as qrToString } from 'qrcode';
   import {
     approveDevice,
@@ -9,6 +10,7 @@
   } from '$lib/api.js';
   import { vaultCrypto } from '$lib/crypto-bridge.js';
   import { clearDeviceIdentity, saveDeviceIdentity } from '$lib/device-store.js';
+  import { getPlatformInfo } from '$lib/runtime.js';
   import { pushToast } from '$lib/toast.svelte.js';
 
   let {
@@ -20,7 +22,18 @@
     onDeviceUpdated
   } = $props();
 
+  let detectedPlatform = $state('web');
   let newDeviceName = $state('Tarayıcı Kasası');
+
+  onMount(async () => {
+    const info = await getPlatformInfo();
+    detectedPlatform = info.platform || 'web';
+    if (info.runtime === 'tauri') {
+      newDeviceName = info.platform === 'android' || info.platform === 'ios'
+        ? 'Mobil Kasa'
+        : 'Masaüstü Kasa';
+    }
+  });
   let registering = $state(false);
   let elevating = $state(false);
   let actingId = $state('');
@@ -102,7 +115,7 @@
 
       const res = await registerDevice({
         deviceName: newDeviceName.trim(),
-        platform: 'web',
+        platform: detectedPlatform,
         publicIdentity: generated.public_identity,
         selfTrustCert: selfCert
       });
@@ -208,9 +221,13 @@
 <div class="grid gap-6 lg:grid-cols-3">
   <!-- Local Browser Device Card -->
   <section class="rounded-2xl border border-slate-800 bg-slate-900/70 p-6">
-    <h2 class="text-base font-semibold text-white">Bu Tarayıcı Cihazı</h2>
+    <h2 class="text-base font-semibold text-white">
+      {detectedPlatform === 'web' ? 'Bu Tarayıcı Cihazı' : 'Bu Mobil/Masaüstü Cihazı'}
+    </h2>
     <p class="mt-1 text-xs text-slate-400">
-      Ed25519 + ML-KEM-1024 + X25519 anahtarları WebCrypto ile IndexedDB içinde korunur.
+      {detectedPlatform === 'web'
+        ? 'Ed25519 + ML-KEM-1024 + X25519 anahtarları WebCrypto ile IndexedDB içinde korunur.'
+        : 'Ed25519 + ML-KEM-1024 + X25519 anahtarları AES-256-GCM-SIV ile gömülü SQLite içinde korunur.'}
     </p>
 
     {#if localDevice}
@@ -284,7 +301,11 @@
           disabled={registering}
           class="w-full cursor-pointer rounded-xl bg-emerald-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-emerald-500 disabled:opacity-60"
         >
-          {registering ? 'Anahtarlar Üretiliyor...' : 'Bu Tarayıcıyı Cihaz Olarak Kaydet'}
+          {registering
+            ? 'Anahtarlar Üretiliyor...'
+            : detectedPlatform === 'web'
+              ? 'Bu Tarayıcıyı Cihaz Olarak Kaydet'
+              : 'Bu Cihazı Hesaba Kaydet'}
         </button>
       </div>
     {/if}

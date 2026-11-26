@@ -1,3 +1,5 @@
+import { isTauriRuntime, tauriInvoke } from './runtime.js';
+
 let worker = null;
 let seq = 0;
 const pending = new Map();
@@ -44,8 +46,21 @@ async function callJson(method, args = [], transfer = []) {
   return JSON.parse(raw);
 }
 
+async function tauriInvokeJson(cmd, args = {}) {
+  const raw = await tauriInvoke(cmd, args);
+  return JSON.parse(raw);
+}
+
 export const vaultCrypto = {
   createRootVault(payload, password, kdfProfile = 'standard', withRecoveryKey = false) {
+    if (isTauriRuntime()) {
+      return tauriInvokeJson('create_root_vault', {
+        payloadJson: JSON.stringify(payload),
+        password,
+        kdfProfile,
+        withRecoveryKey
+      });
+    }
     return callJson('create_root_vault', [
       JSON.stringify(payload),
       password,
@@ -62,6 +77,16 @@ export const vaultCrypto = {
     kdfProfile = 'standard',
     withRecoveryKey = false
   ) {
+    if (isTauriRuntime()) {
+      return tauriInvokeJson('create_nested_vault', {
+        parentVaultId,
+        parentDepth,
+        payloadJson: JSON.stringify(payload),
+        password,
+        kdfProfile,
+        withRecoveryKey
+      });
+    }
     return callJson('create_nested_vault', [
       parentVaultId,
       parentDepth,
@@ -73,6 +98,13 @@ export const vaultCrypto = {
   },
 
   unlockVaultPassword(vaultBlob, password, expectedParentId = null) {
+    if (isTauriRuntime()) {
+      return tauriInvokeJson('unlock_vault_password', {
+        vaultJson: JSON.stringify(vaultBlob),
+        password,
+        expectedParentId
+      });
+    }
     return callJson('unlock_vault_password', [
       JSON.stringify(vaultBlob),
       password,
@@ -81,6 +113,13 @@ export const vaultCrypto = {
   },
 
   unlockVaultRecovery(vaultBlob, recoveryKey, expectedParentId = null) {
+    if (isTauriRuntime()) {
+      return tauriInvokeJson('unlock_vault_recovery', {
+        vaultJson: JSON.stringify(vaultBlob),
+        recoveryKey,
+        expectedParentId
+      });
+    }
     return callJson('unlock_vault_recovery', [
       JSON.stringify(vaultBlob),
       recoveryKey,
@@ -89,6 +128,13 @@ export const vaultCrypto = {
   },
 
   sealVaultUpdate(vaultBlob, dekB64, updatedPayload) {
+    if (isTauriRuntime()) {
+      return tauriInvokeJson('seal_vault_update', {
+        vaultJson: JSON.stringify(vaultBlob),
+        dekB64,
+        updatedPayloadJson: JSON.stringify(updatedPayload)
+      });
+    }
     return callJson('seal_vault_update', [
       JSON.stringify(vaultBlob),
       dekB64,
@@ -97,6 +143,14 @@ export const vaultCrypto = {
   },
 
   rotateVaultPassword(vaultBlob, dekB64, newPassword, kdfProfile = 'standard') {
+    if (isTauriRuntime()) {
+      return tauriInvokeJson('rotate_vault_password', {
+        vaultJson: JSON.stringify(vaultBlob),
+        dekB64,
+        newPassword,
+        kdfProfile
+      });
+    }
     return callJson('rotate_vault_password', [
       JSON.stringify(vaultBlob),
       dekB64,
@@ -106,15 +160,35 @@ export const vaultCrypto = {
   },
 
   addVaultRecoveryKey(vaultBlob, dekB64) {
+    if (isTauriRuntime()) {
+      return tauriInvokeJson('add_vault_recovery_key', {
+        vaultJson: JSON.stringify(vaultBlob),
+        dekB64
+      });
+    }
     return callJson('add_vault_recovery_key', [JSON.stringify(vaultBlob), dekB64]);
   },
 
   revokeVaultRecoveryKeys(vaultBlob) {
+    if (isTauriRuntime()) {
+      return tauriInvokeJson('revoke_vault_recovery_keys', {
+        vaultJson: JSON.stringify(vaultBlob)
+      });
+    }
     return callJson('revoke_vault_recovery_keys', [JSON.stringify(vaultBlob)]);
   },
 
   encryptFileChunked(vaultId, filename, mimeType, bytes, chunkSize = 256 * 1024) {
     const arr = bytes instanceof Uint8Array ? new Uint8Array(bytes) : new Uint8Array(bytes);
+    if (isTauriRuntime()) {
+      return tauriInvokeJson('encrypt_file_chunked', {
+        vaultId,
+        filename,
+        mimeType: mimeType || 'application/octet-stream',
+        data: Array.from(arr),
+        chunkSize
+      });
+    }
     return callJson(
       'encrypt_file_chunked',
       [vaultId, filename, mimeType || 'application/octet-stream', arr, chunkSize],
@@ -122,7 +196,15 @@ export const vaultCrypto = {
     );
   },
 
-  decryptFileChunked(vaultId, manifest, chunks) {
+  async decryptFileChunked(vaultId, manifest, chunks) {
+    if (isTauriRuntime()) {
+      const raw = await tauriInvoke('decrypt_file_chunked', {
+        vaultId,
+        manifestJson: JSON.stringify(manifest),
+        chunksJson: JSON.stringify(chunks)
+      });
+      return new Uint8Array(raw);
+    }
     return callWorker('decrypt_file_chunked', [
       vaultId,
       JSON.stringify(manifest),
@@ -131,18 +213,38 @@ export const vaultCrypto = {
   },
 
   generateDeviceIdentity() {
+    if (isTauriRuntime()) {
+      return tauriInvokeJson('generate_device_identity');
+    }
     return callJson('generate_device_identity');
   },
 
   restoreDevicePublicIdentity(secretJson) {
+    if (isTauriRuntime()) {
+      return tauriInvokeJson('restore_device_public_identity', { secretJson });
+    }
     return callJson('restore_device_public_identity', [secretJson]);
   },
 
   computeSasCode(publicIdentity, userId) {
+    if (isTauriRuntime()) {
+      return tauriInvoke('compute_sas_code', {
+        publicIdentityJson: JSON.stringify(publicIdentity),
+        userId
+      });
+    }
     return callWorker('compute_sas_code', [JSON.stringify(publicIdentity), userId]);
   },
 
   issueDeviceTrustCert(issuerSecretJson, userId, subjectPublicIdentity, ttlSecs = 31_536_000) {
+    if (isTauriRuntime()) {
+      return tauriInvokeJson('issue_device_trust_cert', {
+        issuerSecretJson,
+        userId,
+        subjectPublicJson: JSON.stringify(subjectPublicIdentity),
+        ttlSecs
+      });
+    }
     return callJson('issue_device_trust_cert', [
       issuerSecretJson,
       userId,
@@ -152,6 +254,15 @@ export const vaultCrypto = {
   },
 
   signAuthChallenge(deviceSecretJson, userId, challengeId, nonceB64, expiresAt) {
+    if (isTauriRuntime()) {
+      return tauriInvoke('sign_auth_challenge', {
+        deviceSecretJson,
+        userId,
+        challengeId,
+        nonceB64,
+        expiresAt
+      });
+    }
     return callWorker('sign_auth_challenge', [
       deviceSecretJson,
       userId,
@@ -170,6 +281,17 @@ export const vaultCrypto = {
     vaultBlob,
     inlineChunks = []
   ) {
+    if (isTauriRuntime()) {
+      return tauriInvokeJson('seal_device_transfer', {
+        senderSecretJson,
+        recipientPublicJson: JSON.stringify(recipientPublicIdentity),
+        userId,
+        mode,
+        ttlSecs,
+        vaultJson: JSON.stringify(vaultBlob),
+        inlineChunksJson: JSON.stringify(inlineChunks)
+      });
+    }
     return callJson('seal_device_transfer', [
       senderSecretJson,
       JSON.stringify(recipientPublicIdentity),
@@ -182,6 +304,14 @@ export const vaultCrypto = {
   },
 
   openDeviceTransfer(recipientSecretJson, senderPublicIdentity, expectedUserId, envelope) {
+    if (isTauriRuntime()) {
+      return tauriInvokeJson('open_device_transfer', {
+        recipientSecretJson,
+        senderPublicJson: JSON.stringify(senderPublicIdentity),
+        expectedUserId,
+        envelopeJson: JSON.stringify(envelope)
+      });
+    }
     return callJson('open_device_transfer', [
       recipientSecretJson,
       JSON.stringify(senderPublicIdentity),
@@ -190,7 +320,14 @@ export const vaultCrypto = {
     ]);
   },
 
-  exportPortableBundle(vaultBlob, inlineChunks = []) {
+  async exportPortableBundle(vaultBlob, inlineChunks = []) {
+    if (isTauriRuntime()) {
+      const raw = await tauriInvoke('export_portable_bundle', {
+        vaultJson: JSON.stringify(vaultBlob),
+        inlineChunksJson: JSON.stringify(inlineChunks)
+      });
+      return new Uint8Array(raw);
+    }
     return callWorker('export_portable_bundle', [
       JSON.stringify(vaultBlob),
       JSON.stringify(inlineChunks)
@@ -199,6 +336,11 @@ export const vaultCrypto = {
 
   parsePortableBundle(bytes) {
     const arr = bytes instanceof Uint8Array ? new Uint8Array(bytes) : new Uint8Array(bytes);
+    if (isTauriRuntime()) {
+      return tauriInvokeJson('parse_portable_bundle', {
+        bytes: Array.from(arr)
+      });
+    }
     return callJson('parse_portable_bundle', [arr], [arr.buffer]);
   }
 };

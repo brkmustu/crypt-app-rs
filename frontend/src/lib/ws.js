@@ -1,7 +1,11 @@
+import { getBearerToken } from './api.js';
 import { getWsUrl } from './config.js';
+import { isTauriRuntime, tauriInvoke, tauriListen } from './runtime.js';
 
 export function createVaultSocket(onEvent, onStatusChange, onAuthFailure) {
   let ws = null;
+  let unlistenNativeEvent = null;
+  let unlistenNativeStatus = null;
   let intentionalClose = false;
   let openedOnce = false;
   let reconnectTimer = null;
@@ -14,7 +18,50 @@ export function createVaultSocket(onEvent, onStatusChange, onAuthFailure) {
     }
   };
 
+  const connectNativeTauri = async () => {
+    const bearerToken = getBearerToken();
+    if (!bearerToken) {
+      setStatus('disconnected');
+      return;
+    }
+
+    intentionalClose = false;
+    setStatus('connecting');
+
+    if (!unlistenNativeEvent) {
+      unlistenNativeEvent = await tauriListen('vault-ws-event', (payload) => {
+        if (payload && typeof payload.event === 'string' && onEvent) {
+          onEvent(payload);
+        }
+      });
+    }
+    if (!unlistenNativeStatus) {
+      unlistenNativeStatus = await tauriListen('vault-ws-status', (status) => {
+        if (typeof status === 'string') {
+          setStatus(status);
+        }
+      });
+    }
+
+    try {
+      await tauriInvoke('mobile_ws_connect', {
+        wsUrl: getWsUrl(),
+        bearerToken
+      });
+    } catch {
+      setStatus('error');
+      if (!intentionalClose && onAuthFailure) {
+        await onAuthFailure();
+      }
+    }
+  };
+
   const connect = () => {
+    if (isTauriRuntime() && getBearerToken()) {
+      connectNativeTauri();
+      return;
+    }
+
     if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
       return;
     }
@@ -87,6 +134,17 @@ export function createVaultSocket(onEvent, onStatusChange, onAuthFailure) {
     if (reconnectTimer) {
       clearTimeout(reconnectTimer);
       reconnectTimer = null;
+    }
+    if (isTauriRuntime()) {
+      tauriInvoke('mobile_ws_disconnect').catch(() => {});
+      if (unlistenNativeEvent) {
+        unlistenNativeEvent();
+        unlistenNativeEvent = null;
+      }
+      if (unlistenNativeStatus) {
+        unlistenNativeStatus();
+        unlistenNativeStatus = null;
+      }
     }
     if (ws) {
       try {

@@ -1,3 +1,5 @@
+import { isTauriRuntime, tauriInvoke } from './runtime.js';
+
 const DB_NAME = 'crypt-app-device-v1';
 const STORE_NAME = 'devices';
 const DB_VERSION = 1;
@@ -46,6 +48,14 @@ export async function saveDeviceIdentity(userId, secretJson, publicIdentity) {
   if (!userId || !secretJson || !publicIdentity) {
     throw new Error('Eksik cihaz kimliği parametresi');
   }
+  if (isTauriRuntime()) {
+    await tauriInvoke('mobile_save_device', {
+      userId,
+      secretJson,
+      publicIdentity
+    });
+    return;
+  }
   if (!window.crypto?.subtle) {
     throw new Error('WebCrypto API kullanılamıyor (güvenli bağlam/HTTPS gerekli)');
   }
@@ -82,7 +92,17 @@ export async function saveDeviceIdentity(userId, secretJson, publicIdentity) {
 }
 
 export async function loadDeviceIdentity(userId) {
-  if (!userId || typeof window === 'undefined' || !window.indexedDB) {
+  if (!userId || typeof window === 'undefined') {
+    return null;
+  }
+  if (isTauriRuntime()) {
+    try {
+      return await tauriInvoke('mobile_load_device', { userId });
+    } catch {
+      return null;
+    }
+  }
+  if (!window.indexedDB) {
     return null;
   }
   const db = await openDb();
@@ -109,7 +129,14 @@ export async function loadDeviceIdentity(userId) {
 }
 
 export async function clearDeviceIdentity(userId) {
-  if (!userId || typeof window === 'undefined' || !window.indexedDB) {
+  if (!userId || typeof window === 'undefined') {
+    return;
+  }
+  if (isTauriRuntime()) {
+    await tauriInvoke('mobile_clear_device', { userId });
+    return;
+  }
+  if (!window.indexedDB) {
     return;
   }
   const db = await openDb();
@@ -120,4 +147,90 @@ export async function clearDeviceIdentity(userId) {
   } finally {
     db.close();
   }
+}
+
+// --- Tauri SQLite Offline-First Cache & Outbox Helpers (no-op in Browser mode) ---
+
+export async function saveSessionToken(userId, accessToken) {
+  if (!isTauriRuntime() || !userId) return;
+  try {
+    await tauriInvoke('mobile_save_access_token', { userId, accessToken: accessToken || null });
+  } catch {
+    // Device identity may not exist yet before onboarding
+  }
+}
+
+export async function loadSessionToken(userId) {
+  if (!isTauriRuntime() || !userId) return null;
+  try {
+    return await tauriInvoke('mobile_load_access_token', { userId });
+  } catch {
+    return null;
+  }
+}
+
+export async function cacheVault(
+  userId,
+  vault,
+  updatedByDeviceId,
+  updatedAt = null,
+  deletedAt = null,
+  syncState = 'synced'
+) {
+  if (!isTauriRuntime() || !userId) return;
+  await tauriInvoke('mobile_cache_vault', {
+    userId,
+    vault,
+    updatedByDeviceId,
+    updatedAt,
+    deletedAt,
+    syncState
+  });
+}
+
+export async function listCachedVaults(userId, includeDeleted = false) {
+  if (!isTauriRuntime() || !userId) return [];
+  return tauriInvoke('mobile_list_cached_vaults', { userId, includeDeleted });
+}
+
+export async function cacheChunk(userId, blobId, vaultId, chunk, sizeBytes, synced = false) {
+  if (!isTauriRuntime() || !userId) return;
+  await tauriInvoke('mobile_cache_chunk', {
+    userId,
+    blobId,
+    vaultId,
+    chunk,
+    sizeBytes,
+    synced
+  });
+}
+
+export async function getCachedChunk(userId, blobId) {
+  if (!isTauriRuntime() || !userId) return null;
+  return tauriInvoke('mobile_get_cached_chunk', { userId, blobId });
+}
+
+export async function enqueueOutbox(userId, kind, entityId, payload) {
+  if (!isTauriRuntime() || !userId) return null;
+  return tauriInvoke('mobile_enqueue_outbox', {
+    userId,
+    kind,
+    entityId,
+    payloadJson: typeof payload === 'string' ? payload : JSON.stringify(payload)
+  });
+}
+
+export async function listOutbox(userId) {
+  if (!isTauriRuntime() || !userId) return [];
+  return tauriInvoke('mobile_list_outbox', { userId });
+}
+
+export async function completeOutbox(userId, opId) {
+  if (!isTauriRuntime() || !userId) return false;
+  return tauriInvoke('mobile_complete_outbox', { userId, opId });
+}
+
+export async function recordSeenTransfer(userId, transferId, expiresAt) {
+  if (!isTauriRuntime() || !userId) return true;
+  return tauriInvoke('mobile_record_seen_transfer', { userId, transferId, expiresAt });
 }
