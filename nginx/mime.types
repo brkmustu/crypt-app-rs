@@ -1,0 +1,15 @@
+types {
+    text/html                                        html htm shtml;
+    text/css                                         css;
+    text/plain                                       txt;
+    text/javascript                                  js mjs;
+    application/json                                 json map;
+    application/wasm                                 wasm;
+    application/octet-stream                         bin cvault;
+    image/png                                        png;
+    image/jpeg                                       jpeg jpg;
+    image/svg+xml                                    svg svgz;
+    image/webp                                       webp;
+    image/x-icon                                     ico;
+    font/woff2                                       woff2;
+}

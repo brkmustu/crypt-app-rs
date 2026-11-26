@@ -6,6 +6,7 @@ members = [
     "crates/shared-db",
     "crates/shared-protocol",
     "crates/vault-core",
+    "crates/vault-wasm",
     "services/jwt-validator",
     "services/key-gate",
     "services/vault-relay",
@@ -23,6 +24,7 @@ shared-auth = { path = "crates/shared-auth" }
 shared-db = { path = "crates/shared-db" }
 shared-protocol = { path = "crates/shared-protocol" }
 vault-core = { path = "crates/vault-core" }
+wasm-bindgen = "0.2"
 
 # Post-quantum & hybrid cryptography
 ml-kem = { version = "0.3", features = ["getrandom", "zeroize"] }

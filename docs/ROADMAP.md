@@ -44,8 +44,8 @@ Projenin ana hedefine (birden fazla istemci arasında aynı kullanıcı hesabı 
 - [x] **Faz 1 (Tamamlandı):** Protokol spesifikasyonu ([`docs/VAULT-SPEC.md`](VAULT-SPEC.md)) ve `crates/vault-core` (Matruşka/yan yana `VaultBlob`, Recovery Key, Chunked File AEAD, `DeviceIdentity`/`DeviceTrustCert`, `TransferEnvelope`, `.cvault` paketleme — `19/19` workspace testi ve sıkı `clippy` geçti).
 - [x] **Faz 2 (Tamamlandı):** `docker-compose.yml` içine **ScramDB** (`scramdb/scramdb:latest`, `--pg-address 0.0.0.0:5432`, `SCRAMDB_INITIAL_PASSWORD`) entegrasyonu, `crates/shared-db` kalıcı şeması, Cihaz Güven Zinciri (`QR/SAS`, `DeviceTrustCert`) ve mobil Ed25519 PoP/JWT kimlik doğrulama uç noktaları (`key-gate`, `jwt-validator`, `shared-auth`) — `19/19` çevrimdışı test, `clippy` (`0` uyarı/hata), **`9/9` canlı ScramDB E2E testi** (`0.88s`) ve `nginx -t` geçti.
 - [x] **Faz 3 (Tamamlandı):** Eski `crypt-gate` / `crypt-processor` servislerinin **`vault-relay` + Apache Iggy + ScramDB** sıfır-bilgi hibrit aktarım & senkronizasyon altyapısına evrilmesi (`PushOnce` + `SyncUpdate`, `DeliveryAck` ile silme, içerik-adresli `EncryptedChunk` blob uç noktaları, `(user_id, device_id)` izole WebSocket teslimatı ve Nginx `/api/vault/` + `/ws/vault/` yönlendirmesi — `19/19` çevrimdışı test, `clippy` `0` uyarı/hata, **`6/6` canlı tam-yığın E2E testi (`4.73s`)** ve `nginx -t` geçti).
-- [ ] **Faz 4 (Sıradaki):** `crates/vault-wasm` + SvelteKit 2 **Web İstemcisi** (Web Worker kripto motoru, Matruşka/yan yana Kasa Gezgini, dosya yükleme/indirme, QR/SAS cihaz eşleştirme).
-- [ ] **Faz 5:** **Tauri v2 Mobile (Android & iOS)** istemcisi + gömülü SQLite çevrimdışı kasa deposu, biyometri/Keystore koruması ve Web ↔ Mobil canlı aktarım testleri.
+- [x] **Faz 4 (Tamamlandı):** `crates/vault-wasm` (**Web Worker** kripto motoru) ve SvelteKit 2 **Web İstemcisi** (Matruşka/yan yana Kasa Gezgini, 256 KiB parçalı dosya şifreleme/çözme, isteğe bağlı Recovery Key, `.cvault` paketleme, IndexedDB + non-extractable WebCrypto cihaz kimliği, QR/SAS eşleştirme, Ed25519 PoP girişi, 5dk otomatik kilitleme ve canlı WSS senkronizasyonu — `20/20` Rust testi, `clippy` `0` uyarı/hata, `wasm32` release derlemesi + Node WASM E2E smoke testi, `pnpm build` ve `nginx -t` geçti).
+- [ ] **Faz 5 (Sıradaki):** **Tauri v2 Mobile (Android & iOS)** istemcisi + gömülü SQLite çevrimdışı kasa deposu, biyometri/Keystore koruması ve Web ↔ Mobil canlı aktarım testleri.
 - [ ] **Faz 6:** Tam sistem güvenlik denetimi (`run-3`) ve çoklu istemcili canlı E2E doğrulama.
 
 ---
@@ -98,4 +98,4 @@ git pull origin master
 ```
 
 ### Bir Sonraki Oturumda Başlangıç İstemi
-> `docs/VAULT-SPEC.md ve docs/ROADMAP.md Faz 4 kapsamına göre crates/vault-wasm (Web Worker kripto motoru) ve frontend (SvelteKit 2 + Tailwind v4) üzerinde Zero-Knowledge Matruşka/yan yana Kasa Gezgini, parça dosya yükleme/indirme, QR/SAS cihaz eşleştirme ve WebSocket canlı senkronizasyon arayüzünü uygula.`
+> `docs/VAULT-SPEC.md ve docs/ROADMAP.md Faz 5 kapsamına göre Tauri v2 Mobile (Android + iOS uyumlu) istemci kabuğunu, native Rust vault-core + gömülü SQLite çevrimdışı kasa/parça/outbox deposunu ve QR/biyometri entegrasyonunu uygula.`

@@ -4684,6 +4684,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "vault-wasm"
+version = "0.2.0"
+dependencies = [
+ "base64 0.22.1",
+ "chrono",
+ "getrandom 0.4.3",
+ "serde",
+ "serde_json",
+ "uuid",
+ "vault-core",
+ "wasm-bindgen",
+ "zeroize",
+]
+
+[[package]]
 name = "version_check"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"

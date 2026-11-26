@@ -4,6 +4,9 @@ import { defineConfig } from 'vite';
 
 export default defineConfig({
   plugins: [tailwindcss(), sveltekit()],
+  worker: {
+    format: 'es'
+  },
   server: {
     port: 5173,
     proxy: {

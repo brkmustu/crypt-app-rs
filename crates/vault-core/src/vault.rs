@@ -344,15 +344,25 @@ impl VaultBlob {
     pub fn seal_update(&self, unlocked: &UnlockedVault) -> Result<Self, VaultError> {
         if unlocked.vault_id != self.vault_id
             || unlocked.parent_vault_id != self.parent_vault_id
-            || self.version != VAULT_FORMAT_VERSION
-            || self.suite != VAULT_CRYPTO_SUITE
         {
             return Err(VaultError::UnlockFailed);
         }
-        if unlocked.payload.depth == 0 || unlocked.payload.depth > MAX_VAULT_DEPTH {
+        self.seal_update_with_dek(unlocked.dek(), &unlocked.payload)
+    }
+
+    /// Re-encrypt modified `VaultPayload` using an explicit unlocked `DEK`, incrementing `revision`.
+    pub fn seal_update_with_dek(
+        &self,
+        dek: &[u8; 32],
+        updated_payload: &VaultPayload,
+    ) -> Result<Self, VaultError> {
+        if self.version != VAULT_FORMAT_VERSION || self.suite != VAULT_CRYPTO_SUITE {
+            return Err(VaultError::UnlockFailed);
+        }
+        if updated_payload.depth == 0 || updated_payload.depth > MAX_VAULT_DEPTH {
             return Err(VaultError::DepthLimitExceeded(MAX_VAULT_DEPTH));
         }
-        validate_child_lineage(&self.vault_id, &unlocked.payload)?;
+        validate_child_lineage(&self.vault_id, updated_payload)?;
 
         let next_revision = self
             .revision
@@ -363,8 +373,8 @@ impl VaultBlob {
             &self.vault_id,
             self.parent_vault_id.as_deref(),
             next_revision,
-            unlocked.dek(),
-            &unlocked.payload,
+            dek,
+            updated_payload,
         )?;
 
         Ok(Self {

@@ -10,5 +10,5 @@ export function getWsUrl() {
     return configured;
   }
   const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-  return `${protocol}//${window.location.host}/ws/crypt/`;
+  return `${protocol}//${window.location.host}/ws/vault/`;
 }

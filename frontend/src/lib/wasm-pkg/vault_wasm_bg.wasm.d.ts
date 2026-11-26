@@ -1,0 +1,31 @@
+/* tslint:disable */
+/* eslint-disable */
+export const memory: WebAssembly.Memory;
+export const add_vault_recovery_key: (a: number, b: number, c: number, d: number, e: number) => void;
+export const compute_sas_code: (a: number, b: number, c: number, d: number, e: number) => void;
+export const create_nested_vault: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number) => void;
+export const create_root_vault: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => void;
+export const decrypt_file_chunked: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => void;
+export const encrypt_file_chunked: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number) => void;
+export const export_portable_bundle: (a: number, b: number, c: number, d: number, e: number) => void;
+export const generate_device_identity: (a: number) => void;
+export const issue_device_trust_cert: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => void;
+export const open_device_transfer: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => void;
+export const parse_portable_bundle: (a: number, b: number, c: number) => void;
+export const restore_device_public_identity: (a: number, b: number, c: number) => void;
+export const revoke_vault_recovery_keys: (a: number, b: number, c: number) => void;
+export const rotate_vault_password: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => void;
+export const seal_device_transfer: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number, m: number, n: number) => void;
+export const seal_vault_update: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => void;
+export const sign_auth_challenge: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number) => void;
+export const unlock_vault_password: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => void;
+export const unlock_vault_recovery: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => void;
+export const __wbindgen_export: (a: number) => void;
+export const __wbindgen_export2: () => number;
+export const __wbindgen_externrefs: WebAssembly.Table;
+export const __wbindgen_add_to_stack_pointer: (a: number) => number;
+export const __wbindgen_export3: (a: number, b: number) => number;
+export const __wbindgen_export4: (a: number, b: number, c: number, d: number) => number;
+export const __wbindgen_export5: (a: number, b: number, c: number) => void;
+export const __wbindgen_export6: (a: number) => void;
+export const __wbindgen_start: () => void;

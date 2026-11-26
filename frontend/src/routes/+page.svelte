@@ -1,19 +1,53 @@
 <script>
   import { onDestroy, onMount } from 'svelte';
   import { goto } from '$app/navigation';
-  import { decryptEnvelope, encryptMessage, fetchMe, logout } from '$lib/api.js';
-  import { createCryptSocket } from '$lib/ws.js';
+  import {
+    fetchMe,
+    listDevices,
+    listPendingTransfers,
+    listVaults,
+    logout
+  } from '$lib/api.js';
+  import { loadDeviceIdentity } from '$lib/device-store.js';
+  import { createVaultSocket } from '$lib/ws.js';
   import { pushToast } from '$lib/toast.svelte.js';
+  import VaultExplorer from '$lib/components/VaultExplorer.svelte';
+  import TransfersPanel from '$lib/components/TransfersPanel.svelte';
+  import DevicesPanel from '$lib/components/DevicesPanel.svelte';
+
+  const AUTO_LOCK_MS = 5 * 60 * 1000;
 
   let session = $state(null);
   let checkingSession = $state(true);
   let wsStatus = $state('disconnected');
-  let inputMessage = $state('');
-  let aadContext = $state('crypt-app:v1:payload');
-  let outputMessage = $state('');
-  let loading = $state(false);
+  let activeTab = $state('vaults'); // 'vaults' | 'transfers' | 'devices'
 
-  const socket = createCryptSocket(
+  let localDevice = $state(null);
+  let devices = $state([]);
+  let serverVaults = $state([]);
+  let pendingTransfers = $state([]);
+
+  let lockVaultsFn = () => {};
+  let autoLockTimer = null;
+
+  const socket = createVaultSocket(
+    async (event) => {
+      if (event.event === 'vault_updated') {
+        await refreshVaults();
+        pushToast(
+          'info',
+          event.deleted ? 'Kasa Silindi' : 'Kasa Güncellendi',
+          `Revizyon #${event.revision} başka bir cihazdan senkronize edildi.`
+        );
+      } else if (event.event === 'transfer_available') {
+        await refreshTransfers();
+        pushToast(
+          'success',
+          'Yeni Cihaz Aktarımı Geldi',
+          'Gelen Aktarımlar sekmesinden doğrulayıp içe aktarabilirsiniz.'
+        );
+      }
+    },
     (status) => {
       wsStatus = status;
     },
@@ -25,21 +59,75 @@
           return true;
         }
       } catch {
-        // Keep retry behavior for transient network issues
+        // Retry transiently
       }
       return false;
     }
   );
 
+  function resetAutoLockTimer() {
+    if (autoLockTimer) clearTimeout(autoLockTimer);
+    autoLockTimer = setTimeout(() => {
+      lockVaultsFn();
+      pushToast('info', 'Otomatik Kilitleme', 'Hareketsizlik nedeniyle açık kasa anahtarları bellekten silindi.');
+    }, AUTO_LOCK_MS);
+  }
+
+  async function refreshDevices() {
+    try {
+      devices = await listDevices();
+    } catch {
+      devices = [];
+    }
+  }
+
+  async function refreshVaults() {
+    if (!session?.device_id) {
+      serverVaults = [];
+      return;
+    }
+    try {
+      serverVaults = await listVaults();
+    } catch {
+      serverVaults = [];
+    }
+  }
+
+  async function refreshTransfers() {
+    if (!session?.device_id) {
+      pendingTransfers = [];
+      return;
+    }
+    try {
+      pendingTransfers = await listPendingTransfers();
+    } catch {
+      pendingTransfers = [];
+    }
+  }
+
+  async function reloadSessionAndData() {
+    const me = await fetchMe();
+    if (!me) {
+      await goto('/login');
+      return;
+    }
+    session = me;
+    localDevice = await loadDeviceIdentity(me.username);
+    await refreshDevices();
+
+    if (me.device_id) {
+      await Promise.all([refreshVaults(), refreshTransfers()]);
+      socket.connect();
+    } else {
+      socket.disconnect();
+      activeTab = 'devices';
+    }
+  }
+
   onMount(async () => {
     try {
-      const me = await fetchMe();
-      if (!me) {
-        await goto('/login');
-        return;
-      }
-      session = me;
-      socket.connect();
+      await reloadSessionAndData();
+      resetAutoLockTimer();
     } catch {
       await goto('/login');
     } finally {
@@ -48,200 +136,156 @@
   });
 
   onDestroy(() => {
+    if (autoLockTimer) clearTimeout(autoLockTimer);
+    lockVaultsFn();
     socket.disconnect();
   });
 
-  async function handleEncrypt() {
-    if (!inputMessage) {
-      pushToast('warn', 'Uyarı', 'Lütfen şifrelenecek bir mesaj girin.');
-      return;
-    }
-
-    loading = true;
-    try {
-      await socket.ensureConnected();
-      const { message_id } = await encryptMessage(inputMessage, aadContext);
-      const resultJson = await socket.waitForMessage(message_id);
-      try {
-        outputMessage = JSON.stringify(JSON.parse(resultJson), null, 2);
-      } catch {
-        outputMessage = resultJson;
-      }
-      pushToast('success', 'Şifrelendi', 'Hibrit ML-KEM-1024 + kaskad AEAD zarfı oluşturuldu.');
-    } catch (err) {
-      pushToast('error', 'Hata', err?.message || 'Şifreleme işlemi başarısız.');
-    } finally {
-      loading = false;
-    }
-  }
-
-  async function handleDecrypt() {
-    if (!inputMessage.trim()) {
-      pushToast('warn', 'Uyarı', 'Lütfen çözülecek JSON zarfını girin.');
-      return;
-    }
-
-    let envelope;
-    try {
-      envelope = JSON.parse(inputMessage);
-    } catch {
-      pushToast('error', 'Format Hatası', 'Geçersiz şifreli zarf JSON formatı.');
-      return;
-    }
-
-    loading = true;
-    try {
-      await socket.ensureConnected();
-      const { message_id } = await decryptEnvelope(envelope, aadContext);
-      outputMessage = await socket.waitForMessage(message_id);
-      pushToast('success', 'Çözüldü', 'Mesaj AAD doğrulamasıyla başarıyla çözüldü.');
-    } catch (err) {
-      pushToast('error', 'Hata', err?.message || 'Şifre çözme işlemi başarısız.');
-    } finally {
-      loading = false;
-    }
-  }
-
-  async function handleCopy() {
-    if (!outputMessage) return;
-    try {
-      await navigator.clipboard.writeText(outputMessage);
-      pushToast('success', 'Kopyalandı', 'Çıktı panoya kopyalandı.');
-    } catch {
-      pushToast('error', 'Hata', 'Panoya kopyalama başarısız.');
-    }
-  }
-
   async function handleLogout() {
+    lockVaultsFn();
     socket.disconnect();
-    await logout();
-    await goto('/login');
+    try {
+      await logout();
+      pushToast('info', 'Çıkış Yapıldı', 'Oturum ve jti anahtarı iptal edildi.');
+    } catch (err) {
+      pushToast('warn', 'Çıkış Uyarısı', err?.message || 'Sunucu çıkış onayı alınamadı.');
+    } finally {
+      await goto('/login');
+    }
   }
 
-  const wsBadge = {
-    connected: { text: 'WebSocket Bağlı', dot: 'bg-emerald-400', cls: 'border-emerald-500/30 bg-emerald-950/60 text-emerald-200' },
-    connecting: { text: 'Bağlanıyor...', dot: 'bg-amber-400', cls: 'border-amber-500/30 bg-amber-950/60 text-amber-200' },
-    reconnecting: { text: 'Yeniden Bağlanıyor...', dot: 'bg-amber-400', cls: 'border-amber-500/30 bg-amber-950/60 text-amber-200' },
-    error: { text: 'WS Hatası', dot: 'bg-rose-400', cls: 'border-rose-500/30 bg-rose-950/60 text-rose-200' },
-    disconnected: { text: 'Bağlı Değil', dot: 'bg-slate-400', cls: 'border-slate-700 bg-slate-900 text-slate-300' }
+  const wsBadgeTone = {
+    connected: 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300',
+    connecting: 'border-sky-500/40 bg-sky-500/15 text-sky-300',
+    reconnecting: 'border-amber-500/40 bg-amber-500/15 text-amber-300',
+    disconnected: 'border-slate-700 bg-slate-800/70 text-slate-300',
+    error: 'border-rose-500/40 bg-rose-500/15 text-rose-300'
   };
 </script>
 
+<svelte:window
+  onpointerdown={resetAutoLockTimer}
+  onkeydown={resetAutoLockTimer}
+  onbeforeunload={() => lockVaultsFn()}
+/>
+
 {#if checkingSession}
   <div class="flex min-h-screen items-center justify-center text-sm text-slate-400">
-    Oturum doğrulanıyor...
+    Güvenli oturum ve WebAssembly kripto motoru hazırlanıyor...
   </div>
 {:else if session}
-  <div class="min-h-screen bg-slate-950">
-    <nav class="border-b border-slate-800/80 bg-slate-900/70 backdrop-blur">
-      <div class="mx-auto flex h-16 max-w-5xl items-center justify-between px-4 sm:px-6">
-        <div class="flex items-center gap-3">
-          <div class="flex h-9 w-9 items-center justify-center rounded-xl bg-rose-600/20 text-sm font-bold text-rose-400 ring-1 ring-rose-500/30">
-            C
-          </div>
-          <div>
-            <h1 class="text-base font-semibold text-white">Şifreleme Paneli</h1>
-            <p class="text-[11px] text-slate-400">
-              Kullanıcı: <span class="text-slate-200">{session.username}</span> • Anahtar: <span class="font-mono text-slate-200">{session.active_key_id}</span>
-            </p>
-          </div>
+  <div class="min-h-screen bg-slate-950 text-slate-100">
+    <!-- Top Header -->
+    <header class="border-b border-slate-800/80 bg-slate-900/70 px-6 py-4 backdrop-blur-md">
+      <div class="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-4">
+        <div>
+          <h1 class="text-lg font-semibold tracking-tight text-white">
+            Crypt-App Zero-Knowledge Vault
+          </h1>
+          <p class="text-xs text-slate-400">
+            Kullanıcı: <span class="font-medium text-slate-200">{session.username}</span>
+            •
+            {#if session.device_id}
+              Cihaz PoP Oturumu: <span class="font-mono text-emerald-300">{session.device_id.slice(0, 14)}…</span>
+            {:else}
+              <span class="text-amber-300">Cihazsız Parola Oturumu (Kasa erişimi için cihaz bağlayın)</span>
+            {/if}
+          </p>
         </div>
 
-        <div class="flex items-center gap-3">
-          <span class={`inline-flex items-center gap-2 rounded-full border px-3 py-1 text-xs font-medium ${wsBadge[wsStatus]?.cls}`}>
-            <span class={`h-2 w-2 rounded-full ${wsBadge[wsStatus]?.dot}`}></span>
-            {wsBadge[wsStatus]?.text}
+        <div class="flex flex-wrap items-center gap-2.5">
+          <span class={`rounded-full border px-3 py-1 text-xs font-medium ${wsBadgeTone[wsStatus] || wsBadgeTone.disconnected}`}>
+            WSS: {wsStatus}
           </span>
-
+          <button
+            type="button"
+            onclick={() => {
+              lockVaultsFn();
+              pushToast('info', 'Kilitlendi', 'Tüm açık kasa katmanları ve DEK anahtarları bellekten silindi.');
+            }}
+            class="cursor-pointer rounded-xl border border-amber-500/40 bg-amber-950/40 px-3 py-1.5 text-xs font-medium text-amber-200 hover:bg-amber-900/40"
+          >
+            Tüm Kasaları Kilitle
+          </button>
           <button
             type="button"
             onclick={handleLogout}
-            class="cursor-pointer rounded-xl border border-rose-500/40 bg-rose-600/15 px-3.5 py-2 text-xs font-semibold text-rose-200 transition hover:bg-rose-600/30"
+            class="cursor-pointer rounded-xl border border-slate-700 bg-slate-800 px-3.5 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-700"
           >
             Çıkış Yap
           </button>
         </div>
       </div>
-    </nav>
 
-    <main class="mx-auto max-w-5xl px-4 py-8 sm:px-6">
-      <div class="mb-6 rounded-2xl border border-slate-800 bg-slate-900/60 px-4 py-3 text-xs text-slate-300">
-        <span class="font-semibold text-slate-100">Aktif Kripto Paketi:</span>
-        <span class="ml-2 font-mono text-rose-300">{session.suite}</span>
-      </div>
+      <!-- Navigation Tabs -->
+      <nav class="mx-auto mt-4 flex max-w-6xl gap-2">
+        <button
+          type="button"
+          onclick={() => (activeTab = 'vaults')}
+          class={`cursor-pointer rounded-xl px-4 py-2 text-xs font-semibold transition ${
+            activeTab === 'vaults' ? 'bg-emerald-600 text-white' : 'bg-slate-800/80 text-slate-300 hover:bg-slate-800'
+          }`}
+        >
+          Kasalarım ({serverVaults.filter((v) => !v.deleted_at).length})
+        </button>
+        <button
+          type="button"
+          onclick={() => (activeTab = 'transfers')}
+          class={`cursor-pointer rounded-xl px-4 py-2 text-xs font-semibold transition ${
+            activeTab === 'transfers' ? 'bg-emerald-600 text-white' : 'bg-slate-800/80 text-slate-300 hover:bg-slate-800'
+          }`}
+        >
+          Gelen Aktarımlar ({pendingTransfers.length})
+        </button>
+        <button
+          type="button"
+          onclick={() => (activeTab = 'devices')}
+          class={`cursor-pointer rounded-xl px-4 py-2 text-xs font-semibold transition ${
+            activeTab === 'devices' ? 'bg-emerald-600 text-white' : 'bg-slate-800/80 text-slate-300 hover:bg-slate-800'
+          }`}
+        >
+          Cihazlar & QR/SAS ({devices.length})
+        </button>
+      </nav>
+    </header>
 
-      <div class="space-y-6 rounded-2xl border border-slate-800 bg-slate-900/80 p-6 shadow-xl">
-        <div>
-          <label for="context" class="mb-1.5 block text-xs font-medium tracking-wide text-slate-300 uppercase">
-            AAD Bağlamı (Context)
-          </label>
-          <input
-            id="context"
-            type="text"
-            bind:value={aadContext}
-            disabled={loading}
-            class="w-full rounded-xl border border-slate-700 bg-slate-950/70 px-3.5 py-2.5 font-mono text-xs text-slate-100 outline-none focus:border-rose-500"
-          />
+    <main class="mx-auto max-w-6xl px-6 py-8">
+      {#if !session.device_id}
+        <div class="mb-6 rounded-2xl border border-amber-500/40 bg-amber-950/35 p-4 text-xs text-amber-200">
+          Kasa senkronizasyonu ve cihazlar arası Zero-Knowledge aktarım için önce
+          <strong>Cihazlar & QR/SAS</strong> sekmesinden bu tarayıcıyı güvenilir cihaz olarak kaydedip Ed25519 PoP oturumu başlatın.
         </div>
+      {/if}
 
-        <div>
-          <label for="input-msg" class="mb-1.5 block text-xs font-medium tracking-wide text-slate-300 uppercase">
-            Girdi (Açık Metin veya Şifreli Zarf JSON)
-          </label>
-          <textarea
-            id="input-msg"
-            rows="5"
-            bind:value={inputMessage}
-            disabled={loading}
-            placeholder="Şifrelemek istediğiniz metni veya çözmek istediğiniz EncryptedEnvelope JSON çıktısını girin..."
-            class="w-full rounded-xl border border-slate-700 bg-slate-950/70 p-3.5 font-mono text-sm text-slate-100 placeholder-slate-500 outline-none focus:border-rose-500 disabled:opacity-60"
-          ></textarea>
-        </div>
-
-        <div class="flex flex-wrap items-center justify-center gap-3">
-          <button
-            type="button"
-            onclick={handleEncrypt}
-            disabled={loading}
-            class="cursor-pointer rounded-xl bg-rose-600 px-6 py-2.5 text-sm font-semibold text-white shadow-lg shadow-rose-950/40 transition hover:bg-rose-500 disabled:cursor-not-allowed disabled:opacity-60"
-          >
-            {loading ? 'İşleniyor...' : 'Şifrele'}
-          </button>
-          <button
-            type="button"
-            onclick={handleDecrypt}
-            disabled={loading}
-            class="cursor-pointer rounded-xl border border-slate-700 bg-slate-800 px-6 py-2.5 text-sm font-semibold text-slate-100 transition hover:bg-slate-700 disabled:cursor-not-allowed disabled:opacity-60"
-          >
-            {loading ? 'İşleniyor...' : 'Şifreyi Çöz'}
-          </button>
-        </div>
-
-        <div>
-          <div class="mb-1.5 flex items-center justify-between">
-            <label for="output-msg" class="block text-xs font-medium tracking-wide text-slate-300 uppercase">
-              Sonuç
-            </label>
-            {#if outputMessage}
-              <button
-                type="button"
-                onclick={handleCopy}
-                class="cursor-pointer rounded-lg border border-slate-700 bg-slate-800 px-2.5 py-1 text-xs font-medium text-slate-200 transition hover:bg-slate-700"
-              >
-                Kopyala
-              </button>
-            {/if}
-          </div>
-          <textarea
-            id="output-msg"
-            rows="6"
-            readonly
-            value={outputMessage}
-            placeholder="İşlem sonucu burada görünecek..."
-            class="w-full rounded-xl border border-slate-800 bg-slate-950 p-3.5 font-mono text-xs text-emerald-200 placeholder-slate-600 outline-none"
-          ></textarea>
-        </div>
-      </div>
+      {#if activeTab === 'vaults'}
+        <VaultExplorer
+          username={session.username}
+          activeDeviceId={session.device_id}
+          {localDevice}
+          {devices}
+          {serverVaults}
+          onSyncRefresh={refreshVaults}
+          registerLockHandler={(fn) => (lockVaultsFn = fn)}
+        />
+      {:else if activeTab === 'transfers'}
+        <TransfersPanel
+          username={session.username}
+          {localDevice}
+          {devices}
+          {pendingTransfers}
+          onRefresh={refreshTransfers}
+          onVaultImported={refreshVaults}
+        />
+      {:else}
+        <DevicesPanel
+          username={session.username}
+          activeDeviceId={session.device_id}
+          {localDevice}
+          {devices}
+          onRefresh={refreshDevices}
+          onDeviceUpdated={reloadSessionAndData}
+        />
+      {/if}
     </main>
   </div>
 {/if}
