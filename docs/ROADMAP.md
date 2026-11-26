@@ -27,6 +27,29 @@ Bu doküman, `crypt-app-rs` projesinin mimari modernizasyon, kriptografik güçl
 
 ---
 
+## 5. Dönüşüm 2.0: Matruşka Kasa, Çoklu İstemci E2EE, `vault-relay`, ScramDB & Tauri v2 Mobile
+
+Projenin ana hedefine (birden fazla istemci arasında aynı kullanıcı hesabı altındaki iç içe/yan yana şifreli kasaların Zero-Knowledge E2EE ile güvenle taşınması ve mobil istemci desteği) yönelik kararlaştırılan yeni mimari ve uygulama fazları:
+
+| Bileşen | Kararlaştırılan Teknoloji / Yaklaşım |
+|---|---|
+| **Güvenlik Modeli** | Çift katmanlı Zero-Knowledge E2EE ([`docs/VAULT-SPEC.md`](VAULT-SPEC.md)): İstemci-içi özyinelemeli `VaultBlob` + Cihazlar arası `TransferEnvelope` (`ML-KEM-1024 + X25519 + Ed25519`) |
+| **Kasa Yapısı** | N-katmanlı Matruşka (`NestedVault`, maks. derinlik 16) + Yan yana kasalar; KEK/DEK ayrımı, Argon2id parola + isteğe bağlı **Recovery Key**, zorunlu soy-bağlı AAD, kova padding |
+| **Dosya Desteği** | Parçalı Akış AEAD (`EncryptedFileManifest` + `EncryptedFileChunk`, 256 KiB parçalar, per-chunk HKDF-SHA-512) ve taşınabilir `.cvault` demeti |
+| **Aktarım Modu** | **Hibrit:** `PushOnce` (imzalı `DeliveryAck` / TTL sonrası sunucudan silme) + `SyncUpdate` (kalıcı şifreli senkronizasyon) |
+| **Sunucu Veritabanı** | **ScramDB** (`scramdb/scramdb`, PostgreSQL wire v3, Rust `sqlx` Postgres sürücüsü) |
+| **Mobil İstemci & DB** | **Tauri v2 Mobile (Android + iOS)** + SvelteKit 2 + Tailwind CSS v4 + Native Rust `vault-core` + Gömülü **SQLite** (offline-first şifreli önbellek) |
+
+### Faz Planı
+- [x] **Faz 1 (Tamamlandı):** Protokol spesifikasyonu ([`docs/VAULT-SPEC.md`](VAULT-SPEC.md)) ve `crates/vault-core` (Matruşka/yan yana `VaultBlob`, Recovery Key, Chunked File AEAD, `DeviceIdentity`/`DeviceTrustCert`, `TransferEnvelope`, `.cvault` paketleme — `19/19` workspace testi ve sıkı `clippy` geçti).
+- [ ] **Faz 2 (Sıradaki):** `docker-compose.yml` içine **ScramDB** entegrasyonu, kalıcı kullanıcı/cihaz/revocation şeması, Cihaz Güven Zinciri (`QR/SAS`) ve mobil PoP/JWT kimlik doğrulama uç noktaları (`key-gate`, `shared-auth`).
+- [ ] **Faz 3:** Mevcut `crypt-gate` / `crypt-processor` ikilisinin **`vault-relay` + Apache Iggy** sıfır-bilgi hibrit aktarım & senkronizasyon altyapısına evrilmesi (`PushOnce` + `SyncUpdate`, `DeliveryAck`, `EncryptedChunk` blob uç noktaları).
+- [ ] **Faz 4:** `crates/vault-wasm` + SvelteKit 2 **Web İstemcisi** (Web Worker kripto motoru, Matruşka/yan yana Kasa Gezgini, dosya yükleme/indirme, QR/SAS cihaz eşleştirme).
+- [ ] **Faz 5:** **Tauri v2 Mobile (Android & iOS)** istemcisi + gömülü SQLite çevrimdışı kasa deposu, biyometri/Keystore koruması ve Web ↔ Mobil canlı aktarım testleri.
+- [ ] **Faz 6:** Tam sistem güvenlik denetimi (`run-3`) ve çoklu istemcili canlı E2E doğrulama.
+
+---
+
 ## 2. Kesinleşen Mimari ve Teknoloji Kararları
 
 | Alan | Taban Durum (`b642209`) | Uygulanan Mimari |
@@ -75,4 +98,4 @@ git pull origin master
 ```
 
 ### Bir Sonraki Oturumda Başlangıç İstemi
-> `Canlı ortamda Apache Iggy TLS/ACL ve Nginx HTTPS/WSS yapılandırmalarını (docs/audits/run-2/NEEDS-VALIDATION.md) doğrulayarak üretime hazırlığı tamamla.`
+> `docs/VAULT-SPEC.md ve docs/ROADMAP.md Faz 2 kapsamına göre docker-compose.yml içine ScramDB (PostgreSQL wire v3) ekle, kalıcı kullanıcı/cihaz güven zinciri şemasını ve key-gate cihaz kayıt/QR-SAS onay/mobil PoP kimlik doğrulama uç noktalarını uygula.`

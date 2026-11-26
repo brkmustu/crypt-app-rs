@@ -4,6 +4,7 @@ members = [
     "backend",
     "crates/shared-auth",
     "crates/shared-protocol",
+    "crates/vault-core",
     "services/crypt-gate",
     "services/crypt-processor",
     "services/jwt-validator",
@@ -20,6 +21,7 @@ license = "MIT"
 backend = { path = "backend" }
 shared-auth = { path = "crates/shared-auth" }
 shared-protocol = { path = "crates/shared-protocol" }
+vault-core = { path = "crates/vault-core" }
 
 # Post-quantum & hybrid cryptography
 ml-kem = { version = "0.3", features = ["getrandom", "zeroize"] }
