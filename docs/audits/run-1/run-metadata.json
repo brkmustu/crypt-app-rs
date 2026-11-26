@@ -1,0 +1,66 @@
+{
+  "run_id": "run-1",
+  "repo": "crypt-app-rs",
+  "target": ".",
+  "source_ref": {
+    "commit": "b642209",
+    "dirty": true,
+    "dirty_notes": "Untracked security-audit-skill/ directory only"
+  },
+  "profile": "quick",
+  "scope_paths": [
+    "backend",
+    "services",
+    "nginx",
+    "frontend",
+    "dev-start.sh",
+    "Cargo.toml",
+    ".gitignore"
+  ],
+  "budget": null,
+  "execution_policy": "sandboxed-source-and-local-only",
+  "platform_notes": "Windows host: target code execution omitted because OS empty-env/read-only/resource-limit sandbox and POSIX O_NOFOLLOW/O_NONBLOCK descriptors are unavailable; source-only verification used and skill validators invoked via exported validateDocument() APIs.",
+  "selected_companions": [
+    "ATTACK-CLASSES.md",
+    "WEB-PROTOCOL-AND-AUTH.md",
+    "PROTOCOLS-RPC-AND-MESSAGING.md",
+    "CLIENT-SIDE.md",
+    "DATA-ISOLATION-AND-LIFECYCLE.md",
+    "RESOURCE-EXHAUSTION-AND-AVAILABILITY.md",
+    "SUPPLY-CHAIN-AND-RELEASE.md"
+  ],
+  "prior_runs": [],
+  "shared_file_owners": {
+    "parent": [
+      "run-metadata.json",
+      "architecture.md",
+      "coverage-ledger.json",
+      "findings.json",
+      "REPORT.md",
+      "FINDINGS-DETAIL.md",
+      "NEEDS-VALIDATION.md"
+    ]
+  },
+  "agents_run": {
+    "hunters": [
+      "hunter-auth-api",
+      "hunter-ws-msg",
+      "hunter-crypto-avail",
+      "hunter-client-supply"
+    ],
+    "critics": [
+      "critic-final"
+    ],
+    "verifiers_merged_phase3_phase5": [
+      "verifier-auth",
+      "verifier-ws-msg",
+      "verifier-crypto-avail",
+      "verifier-client-nv"
+    ]
+  },
+  "validation": {
+    "findings_status": "PASS: 15 findings valid (10 confirmed, 4 needs_validation, 1 rejected)",
+    "coverage_ledger_status": "PASS: 11 coverage units valid (9 candidate, 2 deferred)"
+  },
+  "run_status": "complete"
+}

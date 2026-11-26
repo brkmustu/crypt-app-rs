@@ -9,7 +9,9 @@
 - Modern web arayüzü
 
 ## Dokümantasyon
-Detaylı mimari dokümantasyon için [ARCHITECTURE.md](docs/ARCHITECTURE.md) dosyasını inceleyebilirsiniz.
+- Mimari dokümantasyon: [ARCHITECTURE.md](docs/ARCHITECTURE.md)
+- Dönüşüm ve güvenlik yol haritası: [ROADMAP.md](docs/ROADMAP.md)
+- Taban güvenlik denetimi (`run-1`): [REPORT.md](docs/audits/run-1/REPORT.md)
 
 ## Başlangıç
 ```bash

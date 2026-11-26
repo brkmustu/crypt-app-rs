@@ -1,0 +1,1404 @@
+[
+  {
+    "verdict": "needs_validation",
+    "fingerprint": "Cargo.toml::missing-cargo-lock-unpinned-resolution",
+    "title": "Gitignored Cargo.lock and unpinned workspace dependency resolution",
+    "description": "The repository ignores /Cargo.lock in .gitignore and contains no committed lockfile, while workspace member manifests specify floating semver caret version requirements and dev-start.sh invokes cargo run without --locked. Without a committed Cargo.lock and online advisory resolution, exact transitive dependency versions and known vulnerabilities cannot be audited locally.",
+    "claimed_root_cause": ".gitignore excludes /Cargo.lock from version control while backend and service Cargo.toml files specify unpinned caret dependency ranges and build scripts execute cargo without --locked, causing non-deterministic dependency resolution across builds.",
+    "trace": [
+      {
+        "kind": "entrypoint",
+        "file": ".gitignore",
+        "line": 3,
+        "scope": "root gitignore",
+        "description": "Excludes /Cargo.lock from source control, preventing pinned crate versions and checksums from being committed."
+      },
+      {
+        "kind": "propagation",
+        "file": "Cargo.toml",
+        "line": 1,
+        "scope": "workspace",
+        "description": "Defines the Cargo workspace across backend and all services whose Cargo.toml manifests declare floating caret version constraints."
+      },
+      {
+        "kind": "sink",
+        "file": "dev-start.sh",
+        "line": 79,
+        "scope": "dev-start.sh",
+        "description": "Invokes cargo run without --locked for crypt-gate, key-gate, and crypt-processor, resolving latest compatible versions dynamically."
+      }
+    ],
+    "evidence": [
+      {
+        "file": ".gitignore",
+        "line": 3,
+        "description": "/Cargo.lock is explicitly ignored and Cargo.lock is absent from the repository."
+      },
+      {
+        "file": "Cargo.toml",
+        "line": 3,
+        "description": "Workspace lists backend, services/crypt-gate, services/crypt-processor, services/jwt-validator, and services/key-gate."
+      },
+      {
+        "file": "backend/Cargo.toml",
+        "line": 6,
+        "description": "Cryptographic and serialization dependencies (aes, ctr, rand, rsa, aes-gcm, serde) use floating caret version ranges."
+      },
+      {
+        "file": "services/crypt-gate/Cargo.toml",
+        "line": 7,
+        "description": "Service dependencies (actix-web, actix-cors, lapin, serde_json, uuid) use floating caret version ranges."
+      },
+      {
+        "file": "services/crypt-processor/Cargo.toml",
+        "line": 7,
+        "description": "Service dependencies (actix-web, actix-ws, tokio, lapin, tokio-tungstenite) use floating caret version ranges."
+      },
+      {
+        "file": "services/key-gate/Cargo.toml",
+        "line": 6,
+        "description": "Service dependencies (actix-web, actix-cors, jsonwebtoken, chrono) use floating caret version ranges."
+      },
+      {
+        "file": "dev-start.sh",
+        "line": 79,
+        "description": "Launches crypt-gate, key-gate (line 82), and crypt-processor (line 85) with cargo run without --locked."
+      }
+    ],
+    "blockers": [
+      "No Cargo.lock file exists in the repository, so exact resolved crate versions and checksums are not observable from source.",
+      "Offline/no-network audit boundaries prevent querying crates.io or advisory databases (cargo generate-lockfile / cargo audit) to verify whether resolved transitive dependencies contain known CVEs.",
+      "CI/release build pipeline configurations or private registry mirrors outside the repository are not visible in source."
+    ],
+    "validation_plan": {
+      "local": "In a sandboxed environment with network access to crates.io and RustSec advisories, run cargo generate-lockfile followed by cargo tree and cargo audit against the workspace manifests to identify resolved versions and any vulnerable crates.",
+      "deployment": "Have the repository owner inspect CI/CD and release build definitions to verify whether an out-of-band Cargo.lock, cargo build --locked, or an internal vetted crate mirror is enforced for production builds."
+    }
+  },
+  {
+    "verdict": "confirmed",
+    "fingerprint": "avail-nonce-slice-panic-kills-decrypt-consumer",
+    "title": "Unvalidated nonce slice length in CryptService::decrypt_data panics Nonce::from_slice and permanently terminates the decrypt consumer task",
+    "description": "CryptService::decrypt_data decodes the caller-supplied base64 nonce and passes it directly to aes_gcm::Nonce::from_slice(&nonce) without verifying that the decoded length is exactly 12 bytes. Because POST /api/crypt/decrypt and POST /api/crypt/encrypt are unauthenticated and handle_decrypt_messages runs inside a single unsupervised tokio::spawn task, an unauthenticated caller can obtain a valid encrypted_key via /api/crypt/encrypt and WebSocket broadcast, submit it to /api/crypt/decrypt with a non-12-byte base64 nonce, trigger a panic in Nonce::from_slice, and permanently kill decrypt_queue consumption until manual service restart.",
+    "root_cause": "backend/src/crypt.rs:109 calls Nonce::from_slice(&nonce) (GenericArray::from_slice, which asserts slice.len() == 12 and panics otherwise) on untrusted base64-decoded bytes from EncryptedData.nonce without prior length validation, while services/crypt-processor/src/main.rs:341 spawns handle_decrypt_messages once with no restart supervision or panic isolation.",
+    "intended_behavior": "Nonce lengths other than 12 bytes should be rejected before AES-GCM initialization with a structured CryptError::CryptFailed error, leaving the RabbitMQ decrypt consumer alive and processing subsequent messages.",
+    "trace": [
+      {
+        "kind": "entrypoint",
+        "file": "services/crypt-gate/src/main.rs",
+        "line": 61,
+        "scope": "decrypt",
+        "description": "Unauthenticated POST /decrypt (proxied at /api/crypt/decrypt by nginx/nginx.conf:75-92) deserializes web::Json<EncryptedData> with an arbitrary base64 nonce string and publishes it to DECRYPT_QUEUE."
+      },
+      {
+        "kind": "propagation",
+        "file": "services/crypt-processor/src/main.rs",
+        "line": 256,
+        "scope": "handle_decrypt_messages",
+        "description": "Unsupervised single consumer task pops delivery from decrypt_queue, parses CryptMessage, and invokes process_message -> decrypt_data."
+      },
+      {
+        "kind": "propagation",
+        "file": "services/crypt-processor/src/main.rs",
+        "line": 70,
+        "scope": "decrypt_data",
+        "description": "Deserializes EncryptedData JSON from message.data without checking decoded field lengths and passes &encrypted_data to crypt_service.decrypt_data."
+      },
+      {
+        "kind": "sink",
+        "file": "backend/src/crypt.rs",
+        "line": 109,
+        "scope": "CryptService::decrypt_data",
+        "description": "After RSA decryption of a valid encrypted_key produces a 32-byte AES key, Nonce::from_slice(&nonce) panics when nonce.len() != 12, unwinding and permanently terminating the handle_decrypt_messages task."
+      }
+    ],
+    "evidence": [
+      {
+        "file": "services/crypt-gate/src/main.rs",
+        "line": 62,
+        "description": "POST /decrypt accepts web::Json<EncryptedData> with no authentication middleware and no validation of nonce length."
+      },
+      {
+        "file": "services/crypt-processor/src/main.rs",
+        "line": 341,
+        "description": "handle_decrypt_messages is spawned once via tokio::spawn without joining, monitoring, or restarting on task failure."
+      },
+      {
+        "file": "backend/src/crypt.rs",
+        "line": 94,
+        "description": "BASE64.decode(&encrypted.nonce) accepts any valid base64 length (such as 0 or 3 bytes)."
+      },
+      {
+        "file": "backend/src/crypt.rs",
+        "line": 109,
+        "description": "Nonce::from_slice(&nonce) panics via GenericArray::from_slice assertion when nonce.len() != 12."
+      }
+    ],
+    "conditions": [
+      {
+        "kind": "authentication_level",
+        "description": "No authentication or authorization is enforced on /api/crypt/encrypt, /api/crypt/decrypt, or /ws/crypt/ in nginx/nginx.conf, crypt-gate, or crypt-processor."
+      },
+      {
+        "kind": "data_state",
+        "description": "Execution reaches line 109 only after private_key.decrypt and Aes256Gcm::new_from_slice(&aes_key) succeed, which requires an encrypted_key encrypted under crypt-processor's current RSA public key (obtainable by submitting a plaintext string to /api/crypt/encrypt and reading the broadcast EncryptedData over /ws/crypt/)."
+      }
+    ],
+    "execution": {
+      "attacker_perspective": "Unauthenticated remote client able to reach nginx /api/crypt/ and /ws/crypt/ (or crypt-gate:8081 and crypt-processor:8083 directly).",
+      "payloads": [
+        "POST /api/crypt/encrypt JSON string body (e.g., \"sample\") to obtain a valid EncryptedData.encrypted_key bound to crypt-processor's active keypair via WebSocket broadcast",
+        "POST /api/crypt/decrypt JSON body {\"encrypted_key\":\"<valid_base64_key>\",\"nonce\":\"\",\"data\":\"\"}"
+      ],
+      "instructions": [
+        "Connect a WebSocket client to /ws/crypt/ to observe WebSocketResponse messages emitted by crypt-processor.",
+        "Send one POST /api/crypt/encrypt request with any string to obtain an EncryptedData JSON payload whose encrypted_key decrypts to a 32-byte AES-256 key under crypt-processor's active private key.",
+        "Submit POST /api/crypt/decrypt reusing that encrypted_key paired with a valid base64 nonce whose decoded length is not 12 bytes (such as empty string \"\").",
+        "Submit a subsequent valid POST /api/crypt/decrypt request to observe that decrypt_queue messages are no longer processed."
+      ],
+      "observed_result": "Source verification confirms BASE64.decode(\"\") yields a 0-byte Vec<u8>, RSA decryption and Aes256Gcm::new_from_slice succeed for the valid encrypted_key, and Nonce::from_slice(&nonce) at backend/src/crypt.rs:109 panics inside the sole unsupervised tokio::spawn(handle_decrypt_messages(...)) task, permanently stopping all decryption across the shared service until manual restart."
+    },
+    "remediation": {
+      "strategy": "Validate that decoded nonce length equals 12 bytes (and encrypted_key length matches the RSA modulus size) in CryptService::decrypt_data before calling Nonce::from_slice, and wrap consumer loops in supervised restart/panic-recovery logic.",
+      "code_changes": [
+        {
+          "file_name": "backend/src/crypt.rs",
+          "fixed_code": "        if nonce.len() != 12 {\n            return Err(CryptError::CryptFailed(format!(\"Invalid AES-GCM nonce length: expected 12 bytes, got {}\", nonce.len())));\n        }\n        let nonce_array = <[u8; 12]>::try_from(nonce.as_slice())\n            .map_err(|_| CryptError::CryptFailed(\"Invalid AES-GCM nonce length\".to_string()))?;\n        let decrypted = cipher\n            .decrypt(Nonce::from(&nonce_array), encrypted_data.as_ref())\n            .map_err(|e| CryptError::CryptFailed(format!(\"AES decryption error: {}\", e)))?;"
+        }
+      ]
+    },
+    "severity": {
+      "likelihood": {
+        "score": "high",
+        "reason": "Both prerequisites (/api/crypt/encrypt + /ws/crypt/ to get a valid encrypted_key and /api/crypt/decrypt with nonce: \"\") are unauthenticated and deterministic on the first attempt."
+      },
+      "impact": {
+        "score": "high",
+        "reason": "One request permanently kills the shared RabbitMQ decrypt consumer task for all users across the deployment until manual process restart."
+      },
+      "overall_severity": "high"
+    },
+    "confidence": {
+      "score": "high",
+      "reason": "Every step from unauthenticated HTTP ingress through RabbitMQ consumer dispatch to the Nonce::from_slice assertion and unsupervised tokio::spawn task is directly established in source."
+    }
+  },
+  {
+    "verdict": "confirmed",
+    "fingerprint": "avail-rabbitmq-hol-retry-sleep-and-missing-nack",
+    "title": "Sequential RabbitMQ consumers suffer 11-second head-of-line retry blocking when no WebSocket client is connected and leak unacked deliveries on malformed JSON",
+    "description": "handle_encrypt_messages and handle_decrypt_messages consume RabbitMQ deliveries sequentially with no basic_qos concurrency or worker spawning. When no WebSocket client is connected, each message triggers 3 outer retries calling WebSocketManager::broadcast_message (which itself retries 3 times with 1-second sleeps and pushes a duplicate copy to pending_messages each time), stalling the consumer for 11 seconds per message and triplicating pending_messages entries. In addition, delivery.ack is placed inside the serde_json::from_slice::<CryptMessage> Ok branch, leaving malformed deliveries unacknowledged without nack/reject.",
+    "root_cause": "services/crypt-processor/src/main.rs:223-286 runs single-threaded async loops over consumer.next().await combining nested 3x3 retry sleeps (lines 114-147 and 239-248 / 271-280) with placement of delivery.ack inside the deserialization success block (lines 250 and 282) and no else branch to nack invalid payloads.",
+    "intended_behavior": "Message processing and WebSocket broadcast should not block RabbitMQ queue consumption with multi-second sleeps or duplicate pending-queue inserts, and malformed deliveries should be explicitly rejected/dead-lettered via basic_nack(requeue=false).",
+    "trace": [
+      {
+        "kind": "entrypoint",
+        "file": "services/crypt-gate/src/main.rs",
+        "line": 29,
+        "scope": "encrypt",
+        "description": "Unauthenticated POST /encrypt (or POST /decrypt at line 61) enqueues arbitrary numbers of QueueMessage payloads into ENCRYPT_QUEUE or DECRYPT_QUEUE with no rate limit."
+      },
+      {
+        "kind": "propagation",
+        "file": "services/crypt-processor/src/main.rs",
+        "line": 223,
+        "scope": "handle_encrypt_messages",
+        "description": "Sequential while-let loop reads one delivery at a time; skips ack/nack if JSON deserialization fails (line 230) and enters a 3-attempt retry loop calling broadcast_message with 1-second sleeps on failure (lines 239-248)."
+      },
+      {
+        "kind": "sink",
+        "file": "services/crypt-processor/src/main.rs",
+        "line": 110,
+        "scope": "WebSocketManager::broadcast_message",
+        "description": "When connections is empty or all sends fail, loops 3 times sleeping 1 second per attempt (3 seconds total per call) and appends message to pending_messages before returning false, yielding 11 seconds of sequential head-of-line blocking and 3 duplicate pending_messages entries per queued request."
+      }
+    ],
+    "evidence": [
+      {
+        "file": "services/crypt-processor/src/main.rs",
+        "line": 114,
+        "description": "broadcast_message sleeps 1 second up to max_retries = 3 times (3s) when connections is empty or sends fail, then pushes to pending_messages and returns false."
+      },
+      {
+        "file": "services/crypt-processor/src/main.rs",
+        "line": 230,
+        "description": "if let Ok(message) = serde_json::from_slice::<CryptMessage>(&delivery.data) has no else branch to basic_nack/basic_reject malformed deliveries."
+      },
+      {
+        "file": "services/crypt-processor/src/main.rs",
+        "line": 239,
+        "description": "Outer retry loop in handle_encrypt_messages invokes broadcast_message up to 3 times with two additional 1-second sleeps (3+1+3+1+3 = 11 seconds per message) before acking."
+      },
+      {
+        "file": "services/crypt-processor/src/main.rs",
+        "line": 250,
+        "description": "delivery.ack is nested inside the serde_json::from_slice Ok block in handle_encrypt_messages."
+      },
+      {
+        "file": "services/crypt-processor/src/main.rs",
+        "line": 263,
+        "description": "handle_decrypt_messages repeats the identical nested retry sleep (lines 271-280) and missing nack on parse error (line 282)."
+      }
+    ],
+    "conditions": [
+      {
+        "kind": "data_state",
+        "description": "The 11-second per-message head-of-line delay and 3x pending_messages duplication occur whenever WebSocketManager.connections has no active recipients; missing ack/nack occurs if any producer publishes non-CryptMessage bytes to RabbitMQ."
+      },
+      {
+        "kind": "authentication_level",
+        "description": "POST /api/crypt/encrypt and POST /api/crypt/decrypt are unauthenticated and unthrottled, allowing rapid queue filling."
+      }
+    ],
+    "execution": {
+      "attacker_perspective": "Unauthenticated remote HTTP client submitting queued operations while no WebSocket clients are connected (or a producer publishing malformed messages to RabbitMQ).",
+      "payloads": [
+        "Burst of N unauthenticated POST /api/crypt/encrypt JSON string requests while 0 WebSocket clients are connected",
+        "A non-CryptMessage byte payload published to encrypt_queue or decrypt_queue"
+      ],
+      "instructions": [
+        "Ensure zero active WebSocket connections exist on crypt-processor:8083.",
+        "Send N sequential or concurrent POST /api/crypt/encrypt requests via /api/crypt/encrypt.",
+        "Inspect consumer timing in handle_encrypt_messages and pending_messages population."
+      ],
+      "observed_result": "Source inspection proves each queued message stalls the sequential handle_encrypt_messages loop for 11 seconds (3 broadcast_message calls x 3s + 2 outer 1s sleeps) and pushes 3 duplicate copies of the response into pending_messages, creating 11*N seconds of head-of-line queue starvation; any non-CryptMessage delivery on RabbitMQ remains unacknowledged indefinitely and is redelivered upon channel reset."
+    },
+    "remediation": {
+      "strategy": "Remove blocking retry sleeps from the RabbitMQ consumer path (enqueue once into a bounded pending store if needed without nested retries), configure basic_qos prefetch and bounded concurrent processing, and explicitly call delivery.nack with requeue=false when JSON deserialization fails.",
+      "code_changes": [
+        {
+          "file_name": "services/crypt-processor/src/main.rs",
+          "fixed_code": "            match serde_json::from_slice::<CryptMessage>(&delivery.data) {\n                Ok(message) => {\n                    let response = process_message(message, &crypt_service).await;\n                    if let Ok(response_json) = serde_json::to_string(&response) {\n                        let _ = manager.broadcast_message(response_json).await;\n                    }\n                    let _ = delivery.ack(BasicAckOptions::default()).await;\n                }\n                Err(_) => {\n                    let _ = delivery.nack(BasicNackOptions { requeue: false, ..Default::default() }).await;\n                }\n            }"
+        }
+      ]
+    },
+    "severity": {
+      "likelihood": {
+        "score": "medium",
+        "reason": "HTTP queueing is unauthenticated, but head-of-line blocking depends on no WebSocket clients being connected and missing nack requires malformed AMQP payloads."
+      },
+      "impact": {
+        "score": "medium",
+        "reason": "Causes 11-second-per-message shared queue starvation, 3x pending-buffer amplification, and unacked poison-message retention across restarts."
+      },
+      "overall_severity": "medium"
+    },
+    "confidence": {
+      "score": "high",
+      "reason": "The nested sleep loops, 3x pending_messages push, sequential consumer loop, and missing nack branch are directly verified in services/crypt-processor/src/main.rs."
+    }
+  },
+  {
+    "verdict": "confirmed",
+    "fingerprint": "avail-unbounded-ws-queues-oom",
+    "title": "Unbounded per-connection WebSocket mpsc channels and pending_messages buffer allow unauthenticated OOM exhaustion of crypt-processor",
+    "description": "WebSocketManager stores an mpsc::UnboundedSender<String> for every unauthenticated GET /ws connection and an uncapped Vec<String> pending_messages buffer when no connections receive a broadcast. Neither nginx/nginx.conf nor crypt-processor limits concurrent WebSocket connections, connection origin, or queue depth, while unauthenticated POST /api/crypt/encrypt requests generate amplified JSON responses broadcast to all connected channels and retained indefinitely for slow readers or when no clients are connected.",
+    "root_cause": "services/crypt-processor/src/main.rs:84-85, 149-150, and 172 use unbounded tokio::sync::mpsc::unbounded_channel() per WebSocket client and an uncapped Vec<String> for pending_messages with no connection limit, per-client send queue bound, or eviction policy, while POST /api/crypt/encrypt and GET /ws are exposed without authentication or rate limiting.",
+    "intended_behavior": "WebSocket connections should be authenticated and capped, each client outbound queue should use a bounded channel with backpressure or slow-consumer disconnect, and pending_messages should have strict size/count bounds and TTL eviction (or messages should target only the requesting client).",
+    "trace": [
+      {
+        "kind": "entrypoint",
+        "file": "services/crypt-processor/src/main.rs",
+        "line": 164,
+        "scope": "websocket",
+        "description": "Unauthenticated GET /ws (proxied via nginx /ws/crypt/ with 3600s timeouts and allow_any_origin CORS) registers an mpsc::unbounded_channel() per connection into WebSocketManager.connections."
+      },
+      {
+        "kind": "propagation",
+        "file": "services/crypt-processor/src/main.rs",
+        "line": 110,
+        "scope": "WebSocketManager::broadcast_message",
+        "description": "Every response from handle_encrypt_messages or handle_decrypt_messages is cloned and pushed into every active mpsc::UnboundedSender via tx.send without checking receiver lag or memory usage."
+      },
+      {
+        "kind": "sink",
+        "file": "services/crypt-processor/src/main.rs",
+        "line": 150,
+        "scope": "WebSocketManager::broadcast_message",
+        "description": "Per-client unbounded channels buffer all messages for slow/non-reading clients without bound, and when no connections exist, pending.push(message) appends without capacity limit or eviction until heap exhaustion."
+      }
+    ],
+    "evidence": [
+      {
+        "file": "nginx/nginx.conf",
+        "line": 42,
+        "description": "location /ws/crypt/ proxies WebSocket upgrades to crypt-processor with 3600s timeouts and no authentication or connection limit."
+      },
+      {
+        "file": "services/crypt-processor/src/main.rs",
+        "line": 84,
+        "description": "connections: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<String>>>> imposes no max connections or channel capacity."
+      },
+      {
+        "file": "services/crypt-processor/src/main.rs",
+        "line": 85,
+        "description": "pending_messages: Arc<Mutex<Vec<String>>> has no capacity cap or TTL expiration."
+      },
+      {
+        "file": "services/crypt-processor/src/main.rs",
+        "line": 127,
+        "description": "tx.send(message.clone()) enqueues unboundedly into every connected client's mpsc channel."
+      },
+      {
+        "file": "services/crypt-processor/src/main.rs",
+        "line": 150,
+        "description": "pending.push(message) appends without limit whenever broadcast_message finds no writable connections."
+      },
+      {
+        "file": "services/crypt-processor/src/main.rs",
+        "line": 172,
+        "description": "mpsc::unbounded_channel() is allocated for every incoming GET /ws request."
+      }
+    ],
+    "conditions": [
+      {
+        "kind": "authentication_level",
+        "description": "Both WebSocket /ws/crypt/ and HTTP /api/crypt/encrypt are unauthenticated, allowing any remote client to open idle WebSocket sockets and submit large encryption payloads (up to nginx's 1 MiB default client_max_body_size or Actix's 2 MiB JsonConfig limit)."
+      },
+      {
+        "kind": "system_configuration",
+        "description": "No rate limiting (limit_req/limit_conn) or connection cap is configured in nginx/nginx.conf or Actix-web."
+      }
+    ],
+    "execution": {
+      "attacker_perspective": "Unauthenticated remote client connecting to /ws/crypt/ and /api/crypt/encrypt.",
+      "payloads": [
+        "N idle WebSocket connections to /ws/crypt/ whose TCP receive windows are not drained",
+        "M large string payloads submitted to POST /api/crypt/encrypt (each up to ~1 MiB via nginx, expanding via base64 ciphertext in WebSocketResponse)"
+      ],
+      "instructions": [
+        "Open N WebSocket connections to /ws/crypt/ without draining incoming WebSocket frames (or keep 0 WebSocket connections open so pending_messages buffers all broadcasts).",
+        "Submit M POST /api/crypt/encrypt requests with multi-hundred-kilobyte string bodies.",
+        "Observe heap growth in crypt-processor across N*M unbounded channel items or 3*M duplicated entries in pending_messages."
+      ],
+      "observed_result": "Source analysis confirms neither mpsc::unbounded_channel() nor pending_messages: Vec<String> has any capacity bound, backpressure, or eviction path, causing O(N * M * payload_size) heap retention in crypt-processor until OOM kills the shared service."
+    },
+    "remediation": {
+      "strategy": "Replace mpsc::unbounded_channel with bounded mpsc::channel(N), disconnect slow clients via try_send when full, enforce a maximum concurrent WebSocket connection cap and authentication, and bound pending_messages with a fixed-capacity ring buffer (VecDeque) and TTL.",
+      "code_changes": [
+        {
+          "file_name": "services/crypt-processor/src/main.rs",
+          "fixed_code": "struct WebSocketManager {\n    connections: Arc<Mutex<HashMap<String, mpsc::Sender<String>>>>,\n    pending_messages: Arc<Mutex<std::collections::VecDeque<String>>>,\n}"
+        }
+      ]
+    },
+    "severity": {
+      "likelihood": {
+        "score": "high",
+        "reason": "Unauthenticated WebSocket connections and HTTP encrypt requests can amplify memory O(N * M) with minimal attacker bandwidth."
+      },
+      "impact": {
+        "score": "high",
+        "reason": "Exhausts process memory and OOM-kills crypt-processor, terminating encryption, decryption, and WebSocket delivery for all users and destroying ephemeral in-memory keys."
+      },
+      "overall_severity": "high"
+    },
+    "confidence": {
+      "score": "high",
+      "reason": "Unbounded channels, uncapped pending_messages vector, missing connection limits, and unauthenticated endpoints are directly verified in source."
+    }
+  },
+  {
+    "verdict": "needs_validation",
+    "fingerprint": "crypt-gate-processor/rabbitmq-hardcoded-creds-unauthenticated-producer",
+    "title": "Hardcoded RabbitMQ credentials and unauthenticated queue producer trust between crypt-gate and crypt-processor",
+    "description": "Both crypt-gate and crypt-processor hardcode the plaintext AMQP URI amqp://cryptuser:cryptpass@localhost:5672 in source, and crypt-processor executes encrypt/decrypt operations and broadcasts results solely from unsigned JSON CryptMessage payloads consumed from encrypt_queue and decrypt_queue. Any principal able to connect to the RabbitMQ broker using those credentials or permissive broker ACLs can inject arbitrary cryptographic jobs or consume queued messages, but the repository contains no RabbitMQ configuration defining listener bindings, active users, or queue permissions.",
+    "claimed_root_cause": "Hardcoded static RabbitMQ credentials (cryptuser:cryptpass) over plaintext amqp:// in services/crypt-gate/src/main.rs and services/crypt-processor/src/main.rs, combined with crypt-processor trusting any deserializable CryptMessage on encrypt_queue and decrypt_queue without producer authentication, cryptographic message signing, or broker ACL verification in code.",
+    "trace": [
+      {
+        "kind": "entrypoint",
+        "file": "services/crypt-gate/src/main.rs",
+        "line": 26,
+        "scope": "RABBITMQ_URL",
+        "description": "Hardcoded plaintext AMQP credentials amqp://cryptuser:cryptpass@localhost:5672 used to connect the producer at line 95 and publish unsigned QueueMessage payloads at lines 44-50 and 77-83."
+      },
+      {
+        "kind": "propagation",
+        "file": "services/crypt-processor/src/main.rs",
+        "line": 80,
+        "scope": "RABBITMQ_URL / main",
+        "description": "Consumer connects with the identical hardcoded amqp://cryptuser:cryptpass@localhost:5672 URI at line 310 and subscribes to encrypt_queue and decrypt_queue at lines 316-328."
+      },
+      {
+        "kind": "sink",
+        "file": "services/crypt-processor/src/main.rs",
+        "line": 37,
+        "scope": "process_message / handle_encrypt_messages / handle_decrypt_messages",
+        "description": "Consumers deserialize raw delivery bytes into CryptMessage (lines 230, 263) without sender or signature checks, dispatch encrypt/decrypt operations by message.operation (lines 37-41), and broadcast responses via WebSocket (lines 240, 272)."
+      }
+    ],
+    "evidence": [
+      {
+        "file": "services/crypt-gate/src/main.rs",
+        "line": 26,
+        "description": "Defines const RABBITMQ_URL: &str = \"amqp://cryptuser:cryptpass@localhost:5672\"."
+      },
+      {
+        "file": "services/crypt-gate/src/main.rs",
+        "line": 44,
+        "description": "Publishes serialized QueueMessage to encrypt_queue with default BasicProperties and no authentication metadata."
+      },
+      {
+        "file": "services/crypt-gate/src/main.rs",
+        "line": 77,
+        "description": "Publishes serialized QueueMessage to decrypt_queue with default BasicProperties and no authentication metadata."
+      },
+      {
+        "file": "services/crypt-gate/src/main.rs",
+        "line": 95,
+        "description": "Connects to RabbitMQ using the hardcoded RABBITMQ_URL constant."
+      },
+      {
+        "file": "services/crypt-processor/src/main.rs",
+        "line": 80,
+        "description": "Defines identical const RABBITMQ_URL: &str = \"amqp://cryptuser:cryptpass@localhost:5672\"."
+      },
+      {
+        "file": "services/crypt-processor/src/main.rs",
+        "line": 310,
+        "description": "Connects to RabbitMQ using the hardcoded RABBITMQ_URL and starts consumers on encrypt_queue and decrypt_queue (lines 316-328)."
+      },
+      {
+        "file": "services/crypt-processor/src/main.rs",
+        "line": 263,
+        "description": "Deserializes CryptMessage from decrypt_queue delivery without verifying producer identity or message MAC/signature, passing it to process_message (line 264) which switches on operation (lines 37-41)."
+      }
+    ],
+    "blockers": [
+      "The repository contains no RabbitMQ configuration (rabbitmq.conf, definitions.json, or container/deployment manifests), so whether TCP port 5672 is bound only to loopback or exposed beyond the host cannot be determined from source.",
+      "Whether the hardcoded cryptuser:cryptpass credentials are provisioned and active on the deployed RabbitMQ broker cannot be determined from source.",
+      "Deployed RabbitMQ vhost, exchange, and queue ACLs (and whether TLS is enforced on AMQP) are external runtime state not present in the repository."
+    ],
+    "validation_plan": {
+      "local": "In an isolated local RabbitMQ test container configured with cryptuser:cryptpass, start crypt-processor and publish an unsigned JSON CryptMessage directly to decrypt_queue with an arbitrary id and ciphertext to confirm the broker accepts the hardcoded credentials and crypt-processor decrypts and emits the result without producer authentication.",
+      "deployment": "Ask the deployment owner to inspect RabbitMQ listener bindings (rabbitmq-diagnostics listeners), active users and queue permissions (rabbitmqctl list_users and rabbitmqctl list_permissions), and host/network firewall rules for port 5672 to verify whether cryptuser:cryptpass is active and whether untrusted hosts or local processes can publish to encrypt_queue/decrypt_queue."
+    }
+  },
+  {
+    "verdict": "confirmed",
+    "fingerprint": "crypt-gate.api.unauthenticated-encrypt-decrypt",
+    "title": "Unauthenticated Access to /encrypt and /decrypt Endpoints in crypt-gate",
+    "description": "Neither the nginx reverse proxy (/api/crypt/) nor the crypt-gate service (/encrypt, /decrypt) performs any authentication or JWT validation before publishing cryptographic tasks to RabbitMQ. The jwt-validator crate is an empty Hello World stub, and crypt-gate's middleware module defines only error types.",
+    "root_cause": "services/crypt-gate/src/main.rs mounts POST /encrypt and POST /decrypt without any authentication middleware or FromRequest extractor, services/crypt-gate/src/middleware.rs contains only ServiceError, services/jwt-validator/src/main.rs is an unimplemented stub, and nginx/nginx.conf proxies /api/crypt/ directly to crypt_gate without auth_request or token validation.",
+    "intended_behavior": "Requests to /api/crypt/encrypt and /api/crypt/decrypt (and direct requests to crypt-gate) should require and cryptographically validate a Bearer JWT (as sent by frontend/src/services/cryptService.js) before accepting payloads or publishing tasks to RabbitMQ.",
+    "trace": [
+      {
+        "kind": "entrypoint",
+        "file": "nginx/nginx.conf",
+        "line": 75,
+        "scope": "location /api/crypt/",
+        "description": "Reverse proxy exposes /api/crypt/ and forwards requests directly to http://crypt_gate/ without any authentication or JWT verification."
+      },
+      {
+        "kind": "propagation",
+        "file": "services/crypt-gate/src/main.rs",
+        "line": 119,
+        "scope": "main",
+        "description": "Actix App::new() registers encrypt and decrypt services without any authentication middleware wrapper."
+      },
+      {
+        "kind": "propagation",
+        "file": "services/crypt-gate/src/main.rs",
+        "line": 29,
+        "scope": "encrypt",
+        "description": "POST /encrypt handler (and symmetrically POST /decrypt at line 61) accepts JSON input with no auth extractor or Authorization header check."
+      },
+      {
+        "kind": "sink",
+        "file": "services/crypt-gate/src/main.rs",
+        "line": 44,
+        "scope": "encrypt",
+        "description": "Handler publishes the unauthenticated QueueMessage directly to ENCRYPT_QUEUE on RabbitMQ via basic_publish (and DECRYPT_QUEUE at line 77) and returns 202 Accepted."
+      }
+    ],
+    "evidence": [
+      {
+        "file": "nginx/nginx.conf",
+        "line": 87,
+        "description": "location /api/crypt/ proxies directly to http://crypt_gate/ with only CORS handling and no auth_request or Authorization check."
+      },
+      {
+        "file": "services/jwt-validator/src/main.rs",
+        "line": 1,
+        "description": "jwt-validator is an empty stub printing Hello, world! with no dependencies in services/jwt-validator/Cargo.toml and is unused by crypt-gate."
+      },
+      {
+        "file": "services/crypt-gate/src/middleware.rs",
+        "line": 10,
+        "description": "middleware.rs defines only ServiceError and ResponseError; no authentication middleware or JWT validator exists."
+      },
+      {
+        "file": "services/crypt-gate/src/main.rs",
+        "line": 28,
+        "description": "POST /encrypt (lines 28-58) and POST /decrypt (lines 60-91) publish directly to encrypt_queue (line 44) and decrypt_queue (line 77) without inspecting Authorization headers."
+      },
+      {
+        "file": "services/crypt-gate/Cargo.toml",
+        "line": 6,
+        "description": "crypt-gate has no jsonwebtoken or jwt-validator dependency."
+      },
+      {
+        "file": "services/crypt-processor/src/main.rs",
+        "line": 316,
+        "description": "crypt-processor consumes encrypt_queue and decrypt_queue tasks and performs RSA/AES encryption/decryption without caller authorization."
+      }
+    ],
+    "conditions": [
+      {
+        "kind": "authentication_level",
+        "description": "Unauthenticated caller; no credentials, session cookie, or Bearer JWT are required."
+      },
+      {
+        "kind": "network_routing",
+        "description": "Caller can reach nginx on port 80 (/api/crypt/*) or crypt-gate directly on 127.0.0.1:8081."
+      },
+      {
+        "kind": "third_party_dependency",
+        "description": "RabbitMQ broker must be reachable at amqp://cryptuser:cryptpass@localhost:5672 for basic_publish and downstream consumption by crypt-processor."
+      }
+    ],
+    "execution": {
+      "attacker_perspective": "An unauthenticated network client able to reach the nginx /api/crypt/ proxy or crypt-gate service.",
+      "payloads": [
+        "POST /api/crypt/encrypt with JSON string body and no Authorization header",
+        "POST /api/crypt/decrypt with EncryptedData JSON object and no Authorization header"
+      ],
+      "instructions": [
+        "Send an HTTP POST request to /api/crypt/encrypt (or /encrypt on 127.0.0.1:8081) with Content-Type: application/json and a JSON string body while omitting the Authorization header.",
+        "Send an HTTP POST request to /api/crypt/decrypt (or /decrypt on 127.0.0.1:8081) with Content-Type: application/json and an EncryptedData JSON body while omitting the Authorization header."
+      ],
+      "observed_result": "Verified by source inspection across nginx/nginx.conf, services/crypt-gate/src/main.rs, services/crypt-gate/src/middleware.rs, and services/jwt-validator/src/main.rs: no authentication or JWT validation executes on either route; both handlers unconditionally call basic_publish to ENCRYPT_QUEUE or DECRYPT_QUEUE and return HTTP 202 Accepted with a message_id."
+    },
+    "remediation": {
+      "strategy": "Implement JWT verification middleware or an Actix FromRequest guard in services/crypt-gate (or implement services/jwt-validator and enforce it via nginx auth_request or service middleware) to verify the Bearer token signature, expiration, and claims against a required configured secret before queuing messages in /encrypt or /decrypt."
+    },
+    "severity": {
+      "likelihood": {
+        "score": "high",
+        "reason": "No authentication or token check exists anywhere on /api/crypt/ or in crypt-gate, allowing trivial unauthenticated invocation."
+      },
+      "impact": {
+        "score": "high",
+        "reason": "Any unauthenticated client can enqueue encryption and decryption operations into RabbitMQ, triggering cryptographic operations with the service's RSA private key in crypt-processor (whose results are broadcast over WebSocket)."
+      },
+      "overall_severity": "high"
+    },
+    "confidence": {
+      "score": "high",
+      "reason": "Directly verified in source across nginx/nginx.conf, services/crypt-gate/Cargo.toml, services/crypt-gate/src/main.rs, services/crypt-gate/src/middleware.rs, and services/jwt-validator/src/main.rs."
+    }
+  },
+  {
+    "verdict": "confirmed",
+    "fingerprint": "crypt-processor/stdout-plaintext-logging",
+    "title": "Unconditional stdout logging of plaintext inputs and decrypted outputs in crypt-processor",
+    "description": "crypt-processor derives Debug on CryptMessage and WebSocketResponse without redaction and unconditionally logs both incoming requests and outgoing responses—including plaintext inputs for encrypt operations and decrypted plaintexts for decrypt operations—directly to process stdout via println! calls in process_message and the RabbitMQ consumer loops.",
+    "root_cause": "process_message and the RabbitMQ message handlers (handle_encrypt_messages and handle_decrypt_messages) invoke println! with {:?} on unredacted CryptMessage and WebSocketResponse structs and {} on serialized response_json, emitting sensitive plaintext payloads unconditionally to stdout.",
+    "intended_behavior": "Cryptographic worker services should never log raw plaintext inputs, decrypted outputs, or serialized response payloads containing sensitive data; diagnostic logs should emit only non-sensitive metadata (such as message_id, operation type, and status) under controlled log levels.",
+    "trace": [
+      {
+        "kind": "entrypoint",
+        "file": "services/crypt-processor/src/main.rs",
+        "line": 261,
+        "scope": "handle_decrypt_messages / handle_encrypt_messages",
+        "description": "RabbitMQ consumer receives delivery bytes and deserializes CryptMessage (lines 230 and 263) containing plaintext input (encrypt) or ciphertext input (decrypt)."
+      },
+      {
+        "kind": "propagation",
+        "file": "services/crypt-processor/src/main.rs",
+        "line": 35,
+        "scope": "process_message",
+        "description": "Unconditionally prints {:?} of the incoming CryptMessage (including plaintext data on encrypt) to stdout before executing encrypt_data or decrypt_data."
+      },
+      {
+        "kind": "sink",
+        "file": "services/crypt-processor/src/main.rs",
+        "line": 58,
+        "scope": "process_message / handle_decrypt_messages",
+        "description": "Unconditionally prints {:?} of WebSocketResponse (line 58) and serialized response_json (lines 233 and 266), writing decrypted plaintext outputs to stdout."
+      }
+    ],
+    "evidence": [
+      {
+        "file": "services/crypt-processor/src/main.rs",
+        "line": 19,
+        "description": "CryptMessage derives Debug with unredacted data: String field."
+      },
+      {
+        "file": "services/crypt-processor/src/main.rs",
+        "line": 26,
+        "description": "WebSocketResponse derives Debug with unredacted data: Option<String> containing decrypted plaintext on decrypt operations."
+      },
+      {
+        "file": "services/crypt-processor/src/main.rs",
+        "line": 35,
+        "description": "println!(\"İşlenen mesaj: {:?}\", message); unconditionally logs incoming CryptMessage including plaintext data."
+      },
+      {
+        "file": "services/crypt-processor/src/main.rs",
+        "line": 58,
+        "description": "println!(\"Dönüş mesajı: {:?}\", response); unconditionally logs WebSocketResponse including decrypted plaintext data."
+      },
+      {
+        "file": "services/crypt-processor/src/main.rs",
+        "line": 233,
+        "description": "println!(\"WebSocket üzerinden gönderiliyor: {}\", response_json); logs serialized encrypt response JSON to stdout."
+      },
+      {
+        "file": "services/crypt-processor/src/main.rs",
+        "line": 266,
+        "description": "println!(\"WebSocket üzerinden gönderiliyor: {}\", response_json); logs serialized decrypt response JSON containing decrypted plaintext to stdout."
+      }
+    ],
+    "conditions": [
+      {
+        "kind": "system_configuration",
+        "description": "An alternate reader must have read access to the crypt-processor process stdout stream or aggregated host/container log sinks."
+      }
+    ],
+    "execution": {
+      "attacker_perspective": "Log reader or operator with access to crypt-processor stdout/container logs observing cryptographic operations processed by the worker.",
+      "payloads": [
+        "{\"id\":\"msg-1\",\"operation\":\"encrypt\",\"data\":\"SensitivePlaintextSecret\"}",
+        "{\"id\":\"msg-2\",\"operation\":\"decrypt\",\"data\":\"{\\\"encrypted_key\\\":\\\"...\\\",\\\"nonce\\\":\\\"...\\\",\\\"data\\\":\\\"...\\\"}\"}"
+      ],
+      "instructions": [
+        "Source-verified deterministic execution path (Windows host lacks OS-enforced sandbox for live execution): submit an encrypt or decrypt CryptMessage via crypt-gate or RabbitMQ to crypt-processor.",
+        "Observe crypt-processor stdout when process_message executes lines 35 and 58 and when handle_encrypt_messages / handle_decrypt_messages executes lines 233 and 266."
+      ],
+      "observed_result": "Source verification establishes that process_message unconditionally executes println!(\"İşlenen mesaj: {:?}\", message) at line 35 (printing plaintext data for encrypt) and println!(\"Dönüş mesajı: {:?}\", response) at line 58 (printing decrypted plaintext for decrypt), followed by println!(\"WebSocket üzerinden gönderiliyor: {}\", response_json) at lines 233 and 266 with zero redaction or log-level gating."
+    },
+    "remediation": {
+      "strategy": "Remove println! calls that serialize CryptMessage, WebSocketResponse, or response_json payloads, or implement custom Debug redaction on data fields so logs record only message_id, operation, and success/error status.",
+      "code_changes": [
+        {
+          "file_name": "services/crypt-processor/src/main.rs",
+          "fixed_code": "async fn process_message(message: CryptMessage, crypt_service: &CryptService) -> WebSocketResponse {\n    println!(\"Processing message id={} operation={}\", message.id, message.operation);\n\n    let result = match message.operation.as_str() {\n        \"encrypt\" => encrypt_data(crypt_service, &message.data).await,\n        \"decrypt\" => decrypt_data(crypt_service, &message.data).await,\n        _ => Err(ProcessError::FormatError(\"Geçersiz operasyon\".to_string())),\n    };\n\n    let response = match result {\n        Ok(data) => WebSocketResponse {\n            success: true,\n            message_id: message.id.clone(),\n            data: Some(data),\n            error: None,\n        },\n        Err(err) => WebSocketResponse {\n            success: false,\n            message_id: message.id.clone(),\n            data: None,\n            error: Some(err.to_string()),\n        },\n    };\n\n    println!(\"Processed message id={} success={}\", response.message_id, response.success);\n    response\n}"
+        }
+      ]
+    },
+    "severity": {
+      "likelihood": {
+        "score": "medium",
+        "reason": "Plaintext logging occurs unconditionally on every message processed, though exploiting it requires access to stdout or log aggregation sinks."
+      },
+      "impact": {
+        "score": "medium",
+        "reason": "All plaintext inputs and decrypted outputs processed by crypt-processor are persisted or exposed in cleartext to any reader of service stdout or logs."
+      },
+      "overall_severity": "medium"
+    },
+    "confidence": {
+      "score": "high",
+      "reason": "Verified directly in services/crypt-processor/src/main.rs lines 19-60, 233, and 266 with no conditional gating or redaction."
+    }
+  },
+  {
+    "verdict": "confirmed",
+    "fingerprint": "crypt-processor/ws-unauthenticated-broadcast-and-pending-replay",
+    "title": "Unauthenticated WebSocket endpoint broadcasts all cryptographic results and replays pending responses to any client",
+    "description": "Nginx proxies /ws/crypt/ to crypt-processor GET /ws without authentication, and crypt-processor accepts any WebSocket upgrade without verifying a JWT or session identity. Every processed encrypt/decrypt response is broadcast via WebSocketManager::broadcast_message to all active WebSocket connections regardless of caller, and any response produced while no WebSocket client is connected is stored in pending_messages and replayed in full to the next connecting unauthenticated client in add_connection.",
+    "root_cause": "GET /ws in services/crypt-processor/src/main.rs performs no authentication or authorization, configures permissive CORS, and stores connections in a shared unkeyed HashMap; WebSocketManager::broadcast_message sends every WebSocketResponse to every connected socket and buffers undelivered messages in a global pending_messages Vec replayed to the next client in add_connection, while frontend/src/composables/useWebSocket.js relies solely on client-side message_id filtering.",
+    "intended_behavior": "WebSocket connections to /ws/crypt/ and /ws must authenticate the user (for example via a validated JWT/session bound to the connection), restrict CORS origins, and route each message_id response only to the authenticated principal/session that submitted the corresponding request rather than broadcasting globally or replaying cross-user pending messages.",
+    "trace": [
+      {
+        "kind": "entrypoint",
+        "file": "nginx/nginx.conf",
+        "line": 42,
+        "scope": "location /ws/crypt/",
+        "description": "Proxies unauthenticated WebSocket upgrade requests on port 80 (/ws/crypt/) directly to http://crypt_processor/ws without auth_request or credential verification."
+      },
+      {
+        "kind": "propagation",
+        "file": "services/crypt-processor/src/main.rs",
+        "line": 163,
+        "scope": "websocket / WebSocketManager::add_connection",
+        "description": "GET /ws accepts any WebSocket handshake (line 170) without auth checks and calls add_connection (line 173), which immediately drains and sends all buffered pending_messages to the new unauthenticated client (lines 101-107)."
+      },
+      {
+        "kind": "propagation",
+        "file": "services/crypt-processor/src/main.rs",
+        "line": 272,
+        "scope": "handle_decrypt_messages / handle_encrypt_messages",
+        "description": "Consumers process RabbitMQ CryptMessage jobs and invoke manager.broadcast_message(response_json.clone()) (lines 240 and 272) with decrypted plaintexts or ciphertexts."
+      },
+      {
+        "kind": "sink",
+        "file": "services/crypt-processor/src/main.rs",
+        "line": 126,
+        "scope": "WebSocketManager::broadcast_message",
+        "description": "Iterates over all entries in connections and sends every WebSocketResponse JSON frame (including decrypted plaintext data) to every connected WebSocket client, or appends to pending_messages (lines 149-150) for future replay."
+      }
+    ],
+    "evidence": [
+      {
+        "file": "nginx/nginx.conf",
+        "line": 42,
+        "description": "location /ws/crypt/ forwards upgrades to http://crypt_processor/ws without any authentication check."
+      },
+      {
+        "file": "services/crypt-processor/src/main.rs",
+        "line": 82,
+        "description": "WebSocketManager tracks only an unauthenticated HashMap<String, UnboundedSender<String>> and a global Vec<String> pending_messages."
+      },
+      {
+        "file": "services/crypt-processor/src/main.rs",
+        "line": 101,
+        "description": "add_connection iterates over all pending_messages and sends every queued response to the newly connected socket before clearing pending."
+      },
+      {
+        "file": "services/crypt-processor/src/main.rs",
+        "line": 126,
+        "description": "broadcast_message pushes message.clone() to every active WebSocket sender in connections."
+      },
+      {
+        "file": "services/crypt-processor/src/main.rs",
+        "line": 149,
+        "description": "If no active connection receives the message after 3 retries, broadcast_message pushes it into pending_messages."
+      },
+      {
+        "file": "services/crypt-processor/src/main.rs",
+        "line": 163,
+        "description": "GET /ws handler accepts any connection via actix_ws::handle without validating JWTs, cookies, or session headers."
+      },
+      {
+        "file": "services/crypt-processor/src/main.rs",
+        "line": 295,
+        "description": "Actix-web Cors::default().allow_any_origin().allow_any_method().allow_any_header().supports_credentials() permits cross-origin WebSocket connections."
+      },
+      {
+        "file": "frontend/src/composables/useWebSocket.js",
+        "line": 15,
+        "description": "Client opens new WebSocket('ws://localhost/ws/crypt/') without credentials and ignores frames whose message_id is not in its local messageCallbacks map (lines 36-45)."
+      }
+    ],
+    "conditions": [
+      {
+        "kind": "network_routing",
+        "description": "Attacker must be able to reach nginx /ws/crypt/ (port 80) or crypt-processor /ws (127.0.0.1:8083)."
+      },
+      {
+        "kind": "data_state",
+        "description": "Another user or client must execute encrypt or decrypt operations while the attacker is connected or shortly before the attacker connects while no other WebSocket listener was active."
+      }
+    ],
+    "execution": {
+      "attacker_perspective": "Unauthenticated remote client connecting to ws://localhost/ws/crypt/ without any JWT or login session.",
+      "payloads": [
+        "GET /ws/crypt/ HTTP/1.1 (WebSocket Upgrade handshake with no Authorization header or token)"
+      ],
+      "instructions": [
+        "Source-verified deterministic execution path (Windows host lacks OS-enforced sandbox for live execution): open an unauthenticated WebSocket connection to ws://localhost/ws/crypt/ (proxied to crypt-processor GET /ws).",
+        "Trigger a decrypt (or encrypt) operation from any client or wait while an existing user submits a decrypt request, or connect after a decrypt request completed while zero WebSocket clients were active.",
+        "Inspect incoming WebSocket text frames received by the unauthenticated connection."
+      ],
+      "observed_result": "Source verification establishes that GET /ws accepts the upgrade without authentication, add_connection immediately replays every entry in pending_messages (lines 101-107) to the unauthenticated socket, and handle_decrypt_messages / handle_encrypt_messages invoke broadcast_message (lines 126-138, 240, 272) which sends every user's serialized WebSocketResponse—including decrypted plaintext in response.data—to all connected WebSocket clients."
+    },
+    "remediation": {
+      "strategy": "Authenticate WebSocket handshakes using a validated JWT before upgrading the connection, associate each WebSocket connection and queued message_id with the authenticated user/session identity, remove global broadcast and unkeyed pending_messages replay, and restrict CORS to trusted origins.",
+      "code_changes": [
+        {
+          "file_name": "services/crypt-processor/src/main.rs",
+          "fixed_code": "// Key connections and pending responses by authenticated subject/session ID instead of broadcasting globally\nstruct WebSocketManager {\n    connections: Arc<Mutex<HashMap<String, mpsc::Sender<String>>>>,\n    pending_messages: Arc<Mutex<HashMap<String, Vec<String>>>>,\n}\n\nimpl WebSocketManager {\n    async fn send_to_owner(&self, owner_id: &str, message: String) -> bool {\n        let mut connections = self.connections.lock().await;\n        if let Some(tx) = connections.get(owner_id) {\n            if tx.try_send(message.clone()).is_ok() {\n                return true;\n            }\n            connections.remove(owner_id);\n        }\n        drop(connections);\n        let mut pending = self.pending_messages.lock().await;\n        pending.entry(owner_id.to_string()).or_default().push(message);\n        false\n    }\n}"
+        }
+      ]
+    },
+    "severity": {
+      "likelihood": {
+        "score": "high",
+        "reason": "Any unauthenticated client that can reach /ws/crypt/ can connect with a standard WebSocket client and passively receive live and queued responses."
+      },
+      "impact": {
+        "score": "critical",
+        "reason": "Exposes all decrypted plaintexts and encryption outputs across every user of the application to unauthenticated remote attackers."
+      },
+      "overall_severity": "critical"
+    },
+    "confidence": {
+      "score": "high",
+      "reason": "Every step from nginx proxy routing to WebSocket upgrade, broadcast_message, add_connection pending replay, and frontend correlation is directly verified in source."
+    }
+  },
+  {
+    "verdict": "confirmed",
+    "fingerprint": "crypto-ephemeral-mismatched-rsa-keys",
+    "title": "key-gate and crypt-processor generate separate ephemeral in-memory RSA keypairs, breaking cross-service key usage and causing permanent ciphertext loss on restart",
+    "description": "CryptService::new() generates a fresh random 2048-bit RSA keypair in memory with no key-loading or persistence mechanism. Both key-gate (serving public_key in POST /login) and crypt-processor (performing encrypt_data and decrypt_data) independently call CryptService::new() at startup, creating two unrelated RSA keypairs. Consequently, clients encrypting with key-gate's advertised public key cannot be decrypted by crypt-processor, and any restart or horizontal scaling of crypt-processor permanently discards the active private key, rendering all previously encrypted payloads undecryptable.",
+    "root_cause": "backend/src/crypt.rs:40-49 implements only ephemeral in-memory key generation (RsaPrivateKey::new(&mut rng, 2048)) with no persistent keypair loading/KMS integration, and services/key-gate/src/main.rs:74 and services/crypt-processor/src/main.rs:314 each instantiate their own isolated CryptService::new().",
+    "intended_behavior": "crypt-processor and key-gate should share a single persisted/managed asymmetric keypair (or KMS-backed key) across instances and restarts so that public keys advertised at login match decryption keys and stored ciphertexts remain recoverable.",
+    "trace": [
+      {
+        "kind": "entrypoint",
+        "file": "services/key-gate/src/main.rs",
+        "line": 74,
+        "scope": "main",
+        "description": "key-gate instantiates an independent ephemeral CryptService::new() keypair at startup."
+      },
+      {
+        "kind": "propagation",
+        "file": "services/key-gate/src/main.rs",
+        "line": 53,
+        "scope": "login",
+        "description": "POST /login returns LoginResponse.public_key derived from key-gate's separate ephemeral RSA keypair."
+      },
+      {
+        "kind": "sink",
+        "file": "services/crypt-processor/src/main.rs",
+        "line": 314,
+        "scope": "main",
+        "description": "crypt-processor instantiates a second, unrelated ephemeral CryptService::new() keypair for all encrypt/decrypt operations and loses it on every restart."
+      }
+    ],
+    "evidence": [
+      {
+        "file": "backend/src/crypt.rs",
+        "line": 40,
+        "description": "CryptService::new() generates a fresh random 2048-bit RSA keypair and provides no constructor to load an existing key."
+      },
+      {
+        "file": "services/key-gate/src/main.rs",
+        "line": 74,
+        "description": "key-gate creates its own CryptService::new() instance."
+      },
+      {
+        "file": "services/key-gate/src/main.rs",
+        "line": 53,
+        "description": "key-gate serves its own public_key to authenticated clients in LoginResponse."
+      },
+      {
+        "file": "services/crypt-processor/src/main.rs",
+        "line": 314,
+        "description": "crypt-processor creates a separate CryptService::new() instance whose private key is never shared with key-gate or persisted."
+      }
+    ],
+    "conditions": [
+      {
+        "kind": "system_configuration",
+        "description": "Occurs in all deployments of key-gate and crypt-processor because no external key configuration or persistence path exists in source."
+      }
+    ],
+    "execution": {
+      "attacker_perspective": "Any client authenticating via /api/auth/login and submitting payloads encrypted under the returned public_key, or any user relying on previously encrypted EncryptedData across a crypt-processor restart.",
+      "payloads": [
+        "POST /api/auth/login returning key-gate's public_key, followed by POST /api/crypt/decrypt using an AES key encrypted under that public_key",
+        "EncryptedData generated by POST /api/crypt/encrypt submitted to POST /api/crypt/decrypt after restarting crypt-processor"
+      ],
+      "instructions": [
+        "Authenticate to POST /api/auth/login and record the returned public_key.",
+        "Compare against EncryptedData produced by crypt-processor or restart crypt-processor and resubmit previously encrypted EncryptedData to POST /api/crypt/decrypt."
+      ],
+      "observed_result": "Source inspection shows key-gate and crypt-processor hold distinct random 2048-bit RSA keys generated independently by CryptService::new(), so RSA decryption in crypt-processor deterministically fails for key-gate-encrypted payloads and for all prior ciphertexts after a restart."
+    },
+    "remediation": {
+      "strategy": "Load the RSA private key (or wrap keys via a KMS/vault) from secure runtime configuration in crypt-processor, expose only the corresponding public key from key-gate (from the same key source or a dedicated public-key config), and support versioned key IDs for rotation.",
+      "code_changes": [
+        {
+          "file_name": "backend/src/crypt.rs",
+          "fixed_code": "    pub fn from_pkcs8_pem(private_pem: &str) -> Result<Self, CryptError> {\n        use rsa::pkcs8::DecodePrivateKey;\n        let private_key = RsaPrivateKey::from_pkcs8_pem(private_pem)\n            .map_err(|e| CryptError::CryptFailed(format!(\"Private key load error: {}\", e)))?;\n        let public_key = RsaPublicKey::from(&private_key);\n        Ok(Self { private_key, public_key })\n    }"
+        }
+      ]
+    },
+    "severity": {
+      "likelihood": {
+        "score": "high",
+        "reason": "Key mismatch between key-gate and crypt-processor and key loss on restart occur deterministically in every deployment."
+      },
+      "impact": {
+        "score": "medium",
+        "reason": "Permanently destroys decryptability of all stored EncryptedData on service restart or multi-replica routing and breaks client-side encryption using key-gate's public_key, without directly disclosing plaintext."
+      },
+      "overall_severity": "medium"
+    },
+    "confidence": {
+      "score": "high",
+      "reason": "Both independent CryptService::new() calls and the absence of any key-loading constructor are directly established in source."
+    }
+  },
+  {
+    "verdict": "rejected",
+    "fingerprint": "crypto-missing-zeroize-secret-buffers",
+    "title": "Unzeroized AES key and plaintext buffers in backend/src/crypt.rs",
+    "description": "Candidate flagged that CryptService::encrypt_data and CryptService::decrypt_data do not explicitly zeroize temporary symmetric keys (aes_key) or decrypted plaintext buffers (decrypted) on drop despite aes enabling the zeroize feature in backend/Cargo.toml.",
+    "claimed_root_cause": "backend/src/crypt.rs allocates [u8; 32] stack arrays and Vec<u8> heap buffers for AES-256 keys and decrypted plaintext without wrapping them in zeroize::Zeroizing, leaving secret bytes in freed memory after scope exit.",
+    "trace": [
+      {
+        "kind": "entrypoint",
+        "file": "backend/src/crypt.rs",
+        "line": 56,
+        "scope": "CryptService::encrypt_data",
+        "description": "Stack buffer let mut aes_key = [0u8; 32] holds the generated AES-256 key and is not zeroized before returning."
+      },
+      {
+        "kind": "sink",
+        "file": "backend/src/crypt.rs",
+        "line": 100,
+        "scope": "CryptService::decrypt_data",
+        "description": "Heap buffers aes_key (Vec<u8>) and decrypted (Vec<u8>) are not wrapped in Zeroizing before drop."
+      }
+    ],
+    "evidence": [
+      {
+        "file": "backend/Cargo.toml",
+        "line": 7,
+        "description": "aes = { version = \"0.8.4\", features = [\"zeroize\"] } is listed in dependencies without a direct zeroize dependency or usage in backend/src/crypt.rs."
+      },
+      {
+        "file": "backend/src/crypt.rs",
+        "line": 58,
+        "description": "let mut aes_key = [0u8; 32] is not zeroized after Aes256Gcm cipher initialization."
+      },
+      {
+        "file": "backend/src/crypt.rs",
+        "line": 100,
+        "description": "Decrypted aes_key Vec<u8> is dropped without explicit zeroization."
+      },
+      {
+        "file": "backend/src/crypt.rs",
+        "line": 108,
+        "description": "Decrypted plaintext Vec<u8> is converted via String::from_utf8(decrypted) and later dropped without zeroization."
+      }
+    ],
+    "reason": "Rejected as a confirmed vulnerability because it lacks an application-reachable trust boundary or demonstrated impact: all workspace crates use safe Rust with no unsafe blocks and no memory-disclosure endpoint or primitive capable of reading freed stack/heap bytes remotely. Recovering residual unzeroized memory requires an out-of-scope host-level privilege or physical access condition (core dump, swap, debugger, or RAM capture). Keep as a defense-in-depth hardening recommendation to wrap key and plaintext buffers in zeroize::Zeroizing."
+  },
+  {
+    "verdict": "confirmed",
+    "fingerprint": "crypto-pkcs1v15-error-oracle",
+    "title": "RSAES-PKCS1-v1_5 decryption combined with distinct per-stage error messages forwarded over unauthenticated WebSockets creates a decryption padding and key-length oracle",
+    "description": "CryptService::decrypt_data uses RSA PKCS#1 v1.5 decryption (Pkcs1v15Encrypt) and returns distinct error strings distinguishing RSA padding failure ('RSA decryption error: ...'), unpadded plaintext length mismatch ('AES key error: ...' when != 32 bytes), AES-GCM authentication failure ('AES decryption error: ...'), and UTF-8 decoding failure. crypt-processor forwards these exact error strings verbatim in WebSocketResponse.error over an unauthenticated WebSocket broadcast for requests submitted to the unauthenticated POST /api/crypt/decrypt endpoint, creating a Bleichenbacher-style chosen-ciphertext padding/length oracle.",
+    "root_cause": "backend/src/crypt.rs:100-113 uses rsa::Pkcs1v15Encrypt and formats distinct per-stage errors into CryptError::CryptFailed, which services/crypt-processor/src/main.rs:50-55, 74-75, and 265-272 serialize verbatim into WebSocketResponse.error over an unauthenticated WebSocket endpoint.",
+    "intended_behavior": "Asymmetric key wrapping should use RSA-OAEP (e.g., OAEP with SHA-256) rather than PKCS#1 v1.5 encryption, and decryption failures should return a single uniform opaque error message to clients without leaking padding or internal stage outcomes.",
+    "trace": [
+      {
+        "kind": "entrypoint",
+        "file": "services/crypt-gate/src/main.rs",
+        "line": 61,
+        "scope": "decrypt",
+        "description": "Unauthenticated POST /decrypt accepts arbitrary base64-encoded EncryptedData.encrypted_key values and enqueues them onto decrypt_queue."
+      },
+      {
+        "kind": "propagation",
+        "file": "services/crypt-processor/src/main.rs",
+        "line": 70,
+        "scope": "decrypt_data",
+        "description": "Invokes crypt_service.decrypt_data and maps CryptError verbatim into ProcessError::CryptError(e.to_string())."
+      },
+      {
+        "kind": "propagation",
+        "file": "backend/src/crypt.rs",
+        "line": 100,
+        "scope": "CryptService::decrypt_data",
+        "description": "Attempts Pkcs1v15Encrypt decryption and returns distinguishable error messages for RSA padding failure (line 102), non-32-byte AES key length (line 106), and AES-GCM tag failure (line 110)."
+      },
+      {
+        "kind": "sink",
+        "file": "services/crypt-processor/src/main.rs",
+        "line": 265,
+        "scope": "handle_decrypt_messages",
+        "description": "Serializes WebSocketResponse containing the exact error string and broadcasts it to all unauthenticated WebSocket clients connected to /ws/crypt/."
+      }
+    ],
+    "evidence": [
+      {
+        "file": "backend/src/crypt.rs",
+        "line": 100,
+        "description": "private_key.decrypt(Pkcs1v15Encrypt, &encrypted_key) returns 'RSA decryption error: ...' on PKCS#1 v1.5 padding rejection."
+      },
+      {
+        "file": "backend/src/crypt.rs",
+        "line": 105,
+        "description": "Aes256Gcm::new_from_slice(&aes_key) returns 'AES key error: ...' when PKCS#1 v1.5 padding succeeded but unpadded length != 32 bytes."
+      },
+      {
+        "file": "backend/src/crypt.rs",
+        "line": 108,
+        "description": "cipher.decrypt(...) returns 'AES decryption error: ...' when PKCS#1 v1.5 padding succeeded and unpadded length == 32 bytes."
+      },
+      {
+        "file": "services/crypt-processor/src/main.rs",
+        "line": 50,
+        "description": "process_message embeds err.to_string() in WebSocketResponse.error."
+      },
+      {
+        "file": "services/crypt-processor/src/main.rs",
+        "line": 74,
+        "description": "decrypt_data preserves CryptError message in ProcessError::CryptError."
+      },
+      {
+        "file": "services/crypt-processor/src/main.rs",
+        "line": 272,
+        "description": "broadcast_message sends WebSocketResponse JSON to unauthenticated /ws clients."
+      }
+    ],
+    "conditions": [
+      {
+        "kind": "authentication_level",
+        "description": "POST /api/crypt/decrypt and WebSocket /ws/crypt/ are exposed without authentication."
+      },
+      {
+        "kind": "data_state",
+        "description": "Full Bleichenbacher adaptive chosen-ciphertext key recovery additionally requires knowing the RSA public modulus (n, e) of crypt-processor's active keypair (currently not directly served by key-gate due to the separate keypair bug, or obtained if keys are shared/recovered)."
+      }
+    ],
+    "execution": {
+      "attacker_perspective": "Unauthenticated remote client submitting chosen EncryptedData.encrypted_key ciphertexts to POST /api/crypt/decrypt while listening on /ws/crypt/.",
+      "payloads": [
+        "POST /api/crypt/decrypt with malformed 256-byte encrypted_key failing PKCS#1 v1.5 padding",
+        "POST /api/crypt/decrypt with valid PKCS#1 v1.5-padded ciphertext encoding != 32 bytes vs 32 bytes alongside a 12-byte nonce"
+      ],
+      "instructions": [
+        "Connect to /ws/crypt/ to receive WebSocketResponse JSON frames keyed by message_id.",
+        "Submit candidate RSA ciphertexts in encrypted_key paired with a 12-byte base64 nonce to POST /api/crypt/decrypt.",
+        "Distinguish WebSocketResponse.error between 'RSA decryption error', 'AES key error', and 'AES decryption error'."
+      ],
+      "observed_result": "Source verification confirms CryptService::decrypt_data returns three mutually distinguishable error strings corresponding to PKCS#1 v1.5 padding validity and exact 32-byte key length, and crypt-processor broadcasts those exact error strings unredacted in WebSocketResponse.error for every submitted ciphertext."
+    },
+    "remediation": {
+      "strategy": "Migrate RSA key wrapping from Pkcs1v15Encrypt to OAEP with SHA-256 (rsa::Oaep::<sha2::Sha256>::new()), validate input lengths uniformly before decryption, and return a single generic decryption failure message to API/WebSocket clients while logging details server-side only.",
+      "code_changes": [
+        {
+          "file_name": "backend/src/crypt.rs",
+          "fixed_code": "        use rsa::Oaep;\n        use sha2::Sha256;\n        let aes_key = self.private_key\n            .decrypt(Oaep::new::<Sha256>(), &encrypted_key)\n            .map_err(|_| CryptError::CryptFailed(\"Decryption failed\".to_string()))?;"
+        }
+      ]
+    },
+    "severity": {
+      "likelihood": {
+        "score": "medium",
+        "reason": "The unauthenticated error oracle is directly exposed, though practical Bleichenbacher exploitation currently faces friction because crypt-processor does not directly publish its independent ephemeral public modulus."
+      },
+      "impact": {
+        "score": "high",
+        "reason": "Enables adaptive chosen-ciphertext recovery of RSA-encrypted AES-256 session keys and subsequent plaintext decryption when the public key is known or shared."
+      },
+      "overall_severity": "medium"
+    },
+    "confidence": {
+      "score": "high",
+      "reason": "Pkcs1v15Encrypt usage, distinct error strings per cryptographic check, and unauthenticated WebSocket error reflection are all directly verified in source."
+    }
+  },
+  {
+    "verdict": "confirmed",
+    "fingerprint": "key-gate.login.hardcoded-credentials",
+    "title": "Hardcoded Credentials Accepted by key-gate /login Endpoint",
+    "description": "The POST /login handler in services/key-gate/src/main.rs authenticates requests by comparing username and password directly against the hardcoded plaintext strings \"admin\" and \"password123\", then issues a signed JWT for sub=\"admin\" along with the service's RSA public key.",
+    "root_cause": "services/key-gate/src/main.rs:38 performs a static equality check (req.username == \"admin\" && req.password == \"password123\") with no external user store or salted password hash verification.",
+    "intended_behavior": "Authentication should verify user-supplied credentials against a persistent identity store using salted, memory-hard password hashes (or an external identity provider) without hardcoded default credentials in source.",
+    "trace": [
+      {
+        "kind": "entrypoint",
+        "file": "services/key-gate/src/main.rs",
+        "line": 34,
+        "scope": "login",
+        "description": "POST /login (proxied via nginx /api/auth/login at nginx/nginx.conf:95) accepts JSON LoginRequest credentials."
+      },
+      {
+        "kind": "propagation",
+        "file": "services/key-gate/src/main.rs",
+        "line": 38,
+        "scope": "login",
+        "description": "Handler compares req.username and req.password directly against hardcoded literals \"admin\" and \"password123\"."
+      },
+      {
+        "kind": "sink",
+        "file": "services/key-gate/src/main.rs",
+        "line": 46,
+        "scope": "login",
+        "description": "Handler encodes and returns a 24-hour JWT with sub=\"admin\" and the RSA public key in LoginResponse (line 58)."
+      }
+    ],
+    "evidence": [
+      {
+        "file": "services/key-gate/src/main.rs",
+        "line": 38,
+        "description": "Hardcoded credential check: if req.username == \"admin\" && req.password == \"password123\"."
+      },
+      {
+        "file": "services/key-gate/src/main.rs",
+        "line": 46,
+        "description": "Issues a signed JWT with sub=\"admin\" and 1-day expiration (line 42) and returns {token, public_key} (lines 58-61)."
+      },
+      {
+        "file": "services/key-gate/Cargo.toml",
+        "line": 6,
+        "description": "Dependencies include no database client or password-hashing library, confirming no external user database is used."
+      },
+      {
+        "file": "nginx/nginx.conf",
+        "line": 95,
+        "description": "location /api/auth/ proxies login requests to http://key_gate/ (line 107)."
+      }
+    ],
+    "conditions": [
+      {
+        "kind": "authentication_level",
+        "description": "Unauthenticated caller submitting a POST /login request."
+      },
+      {
+        "kind": "network_routing",
+        "description": "Caller can reach /api/auth/login via nginx (port 80) or /login directly on key-gate (127.0.0.1:8082)."
+      }
+    ],
+    "execution": {
+      "attacker_perspective": "An unauthenticated caller able to reach the /api/auth/login or /login endpoint.",
+      "payloads": [
+        "POST /api/auth/login with JSON {\"username\":\"admin\",\"password\":\"password123\"}"
+      ],
+      "instructions": [
+        "Send an HTTP POST request to /api/auth/login (or /login on 127.0.0.1:8082) with Content-Type: application/json containing the hardcoded username \"admin\" and password \"password123\"."
+      ],
+      "observed_result": "Verified by source inspection of services/key-gate/src/main.rs:38-61: the hardcoded comparison succeeds, and key-gate encodes a 24-hour JWT with sub=\"admin\" and returns HTTP 200 OK with token and public_key."
+    },
+    "remediation": {
+      "strategy": "Remove hardcoded credentials from services/key-gate/src/main.rs and validate credentials against a persistent user store with salted, memory-hard password hashes (e.g., Argon2id) or delegate authentication to a dedicated identity provider with rate limiting."
+    },
+    "severity": {
+      "likelihood": {
+        "score": "high",
+        "reason": "Static credentials admin/password123 are committed in source and require no secret discovery beyond reading the code or guessing common defaults, with no rate limiting or lockout."
+      },
+      "impact": {
+        "score": "high",
+        "reason": "Complete authentication bypass on key-gate allowing any caller to obtain a valid signed admin JWT and the RSA public key."
+      },
+      "overall_severity": "high"
+    },
+    "confidence": {
+      "score": "high",
+      "reason": "Hardcoded credential check and token issuance are directly observable at services/key-gate/src/main.rs:38-61."
+    }
+  },
+  {
+    "verdict": "needs_validation",
+    "fingerprint": "key-gate.login.jwt-secret-fallback",
+    "title": "JWT Signing Falls Back to Hardcoded Secret When JWT_SECRET Is Unset",
+    "description": "In services/key-gate/src/main.rs:49, JWT signing falls back to the hardcoded literal \"your-secret-key\" whenever the JWT_SECRET environment variable is unset or invalid UTF-8. The local dev-start.sh script launches key-gate without setting JWT_SECRET, while production runtime environment configuration and any active JWT verifier deployment are outside the repository.",
+    "claimed_root_cause": "services/key-gate/src/main.rs:49 uses env::var(\"JWT_SECRET\").unwrap_or(\"your-secret-key\".to_string()) instead of failing closed when JWT_SECRET is absent, and dev-start.sh:82 starts key-gate without setting JWT_SECRET.",
+    "trace": [
+      {
+        "kind": "entrypoint",
+        "file": "services/key-gate/src/main.rs",
+        "line": 34,
+        "scope": "login",
+        "description": "POST /login receives LoginRequest and constructs JWT Claims after credential validation."
+      },
+      {
+        "kind": "propagation",
+        "file": "dev-start.sh",
+        "line": 82,
+        "scope": "dev-start.sh",
+        "description": "Development startup script launches services/key-gate with RUST_LOG=info cargo run without setting JWT_SECRET."
+      },
+      {
+        "kind": "sink",
+        "file": "services/key-gate/src/main.rs",
+        "line": 49,
+        "scope": "login",
+        "description": "EncodingKey::from_secret uses env::var(\"JWT_SECRET\").unwrap_or(\"your-secret-key\".to_string()) as the HS256 signing key in jsonwebtoken::encode (line 46)."
+      }
+    ],
+    "evidence": [
+      {
+        "file": "services/key-gate/src/main.rs",
+        "line": 49,
+        "description": "Fallback secret \"your-secret-key\" is used whenever env::var(\"JWT_SECRET\") returns Err."
+      },
+      {
+        "file": "dev-start.sh",
+        "line": 82,
+        "description": "key-gate is started without defining JWT_SECRET in its environment."
+      },
+      {
+        "file": "services/jwt-validator/src/main.rs",
+        "line": 1,
+        "description": "In-repo jwt-validator is an empty stub and crypt-gate does not verify JWTs, leaving the deployed verifier configuration unknown from source."
+      }
+    ],
+    "blockers": [
+      "Production runtime environment for key-gate is outside the repository, so whether JWT_SECRET is explicitly set to a strong secret in deployment cannot be determined from source.",
+      "No active JWT verifier exists in the repository (services/jwt-validator/src/main.rs is an empty stub), so whether any deployed verifier or gateway accepts tokens signed with \"your-secret-key\" is outside source visibility."
+    ],
+    "validation_plan": {
+      "local": "Run key-gate locally in an isolated environment with JWT_SECRET unset (matching dev-start.sh:82), submit a valid POST /login request, and verify that the returned HS256 JWT signature validates against the fallback secret \"your-secret-key\".",
+      "deployment": "Ask the environment owner to inspect the deployed key-gate process/container environment to verify whether JWT_SECRET is set to a high-entropy secret, and inspect any deployed API gateway or JWT verifier configuration to confirm which signing secret it enforces."
+    }
+  },
+  {
+    "verdict": "needs_validation",
+    "fingerprint": "nginx/nginx.conf::cleartext-http-ws-transport",
+    "title": "Cleartext HTTP and WebSocket transport configured in Nginx and frontend clients",
+    "description": "The repository Nginx configuration listens only on port 80 without TLS, and frontend client code hardcodes http:// and ws:// URLs for authentication, encryption/decryption API calls, and WebSocket message delivery, while simultaneously setting secure: true cookies for auth_token and public_key. Whether an external TLS-terminating proxy protects non-localhost deployments cannot be determined from repository source.",
+    "claimed_root_cause": "nginx/nginx.conf configures only an unencrypted port 80 listener and frontend clients send credentials, JWTs, and cryptographic payloads to hardcoded http:// and ws:// endpoints without TLS enforcement in the repository.",
+    "trace": [
+      {
+        "kind": "entrypoint",
+        "file": "frontend/src/stores/auth.js",
+        "line": 19,
+        "scope": "useAuthStore.login",
+        "description": "Submits username and password in JSON to hardcoded http://localhost/api/auth/login over cleartext HTTP."
+      },
+      {
+        "kind": "propagation",
+        "file": "frontend/src/composables/useWebSocket.js",
+        "line": 15,
+        "scope": "useWebSocket.connectWebSocket",
+        "description": "Opens an unencrypted WebSocket connection to ws://localhost/ws/crypt/ to receive encryption and decryption responses."
+      },
+      {
+        "kind": "sink",
+        "file": "nginx/nginx.conf",
+        "line": 31,
+        "scope": "http.server",
+        "description": "Binds only listen 80; for server_name localhost with no TLS listener, certificate directives, or HTTPS redirect."
+      }
+    ],
+    "evidence": [
+      {
+        "file": "nginx/nginx.conf",
+        "line": 31,
+        "description": "Server block listens exclusively on port 80 with no SSL/TLS termination or HTTPS redirect."
+      },
+      {
+        "file": "frontend/src/stores/auth.js",
+        "line": 19,
+        "description": "Login request targets http://localhost/api/auth/login; lines 49-54 and 82-87 set auth_token and public_key cookies with secure: true."
+      },
+      {
+        "file": "frontend/src/services/cryptService.js",
+        "line": 6,
+        "description": "Encrypt endpoint targets http://localhost/api/crypt/encrypt with Authorization Bearer header; line 24 targets http://localhost/api/crypt/decrypt."
+      },
+      {
+        "file": "frontend/src/composables/useWebSocket.js",
+        "line": 15,
+        "description": "WebSocket client connects to cleartext ws://localhost/ws/crypt/."
+      },
+      {
+        "file": "frontend/src/utils/axios.js",
+        "line": 5,
+        "description": "Axios client sets baseURL to cleartext http://localhost:8082."
+      }
+    ],
+    "blockers": [
+      "External TLS termination, load balancer, or ingress controller configuration outside the repository is not observable from source.",
+      "Production environment configuration or build-time URL rewrites indicating whether the app is ever exposed beyond local loopback cannot be verified from repository files alone."
+    ],
+    "validation_plan": {
+      "deployment": "Ask the deployment owner to verify the external reverse-proxy/ingress/TLS-terminator configuration in front of Nginx port 80 and confirm whether production builds replace hardcoded http://localhost and ws://localhost URLs with https:// and wss:// endpoints."
+    }
+  },
+  {
+    "verdict": "confirmed",
+    "fingerprint": "services/crypt-processor/src/main.rs::websocket/missing-origin-check",
+    "title": "Missing Origin validation on WebSocket endpoint with permissive credentialed CORS",
+    "description": "The crypt-processor service configures Actix CORS with allow_any_origin().supports_credentials() and accepts WebSocket upgrades on /ws via actix_ws::handle without checking the HTTP Origin header or authenticating the client. Nginx proxies /ws/crypt/ directly to crypt-processor without validating $http_origin (only adding Access-Control-Allow-Origin response headers, which browsers do not enforce on WebSocket handshakes), allowing any untrusted origin to connect and receive broadcast encryption/decryption responses.",
+    "root_cause": "services/crypt-processor/src/main.rs configures Cors::default().allow_any_origin().allow_any_method().allow_any_header().supports_credentials() and upgrades every GET /ws request in websocket() without validating the Origin header or requiring authentication, while nginx/nginx.conf proxies /ws/crypt/ to http://crypt_processor/ws without checking $http_origin.",
+    "intended_behavior": "The WebSocket upgrade handler and reverse proxy should restrict connections to the expected frontend origin (http://localhost:5173, as attempted in services/key-gate/src/main.rs and nginx/nginx.conf), reject untrusted Origin headers during the WebSocket handshake, and avoid allow_any_origin() combined with supports_credentials().",
+    "trace": [
+      {
+        "kind": "entrypoint",
+        "file": "nginx/nginx.conf",
+        "line": 42,
+        "scope": "location /ws/crypt/",
+        "description": "Proxies client WebSocket upgrade requests to http://crypt_processor/ws without checking $http_origin; CORS add_header directives at lines 60-61 do not block WebSocket handshakes in browsers."
+      },
+      {
+        "kind": "propagation",
+        "file": "services/crypt-processor/src/main.rs",
+        "line": 295,
+        "scope": "main",
+        "description": "Configures Cors::default().allow_any_origin().allow_any_method().allow_any_header().supports_credentials() on the Actix HttpServer hosting /ws."
+      },
+      {
+        "kind": "sink",
+        "file": "services/crypt-processor/src/main.rs",
+        "line": 170,
+        "scope": "websocket",
+        "description": "Calls actix_ws::handle(&req, body)? without inspecting Origin or auth credentials and registers the socket in WebSocketManager (line 173), which receives broadcast encrypt/decrypt responses (lines 110-153, 240, 272)."
+      }
+    ],
+    "evidence": [
+      {
+        "file": "services/crypt-processor/src/main.rs",
+        "line": 163,
+        "description": "GET /ws handler calls actix_ws::handle(&req, body)? at line 170 and manager.add_connection() at line 173 with zero Origin or token checks."
+      },
+      {
+        "file": "services/crypt-processor/src/main.rs",
+        "line": 295,
+        "description": "Cors::default().allow_any_origin().allow_any_method().allow_any_header().supports_credentials() allows credentialed cross-origin requests from any origin."
+      },
+      {
+        "file": "services/crypt-processor/src/main.rs",
+        "line": 240,
+        "description": "handle_encrypt_messages (line 240) and handle_decrypt_messages (line 272) call manager.broadcast_message(), pushing processed results including decrypted plaintext to all active WebSocket connections."
+      },
+      {
+        "file": "nginx/nginx.conf",
+        "line": 42,
+        "description": "location /ws/crypt/ forwards Upgrade/Connection headers to http://crypt_processor/ws without validating $http_origin or hiding upstream CORS headers."
+      },
+      {
+        "file": "services/key-gate/src/main.rs",
+        "line": 80,
+        "description": "Baseline key-gate service configures .allowed_origin(\"http://localhost:5173\") rather than allow_any_origin()."
+      },
+      {
+        "file": "frontend/src/composables/useWebSocket.js",
+        "line": 15,
+        "description": "Frontend connects to ws://localhost/ws/crypt/ without passing any channel-specific token or authentication header."
+      }
+    ],
+    "conditions": [
+      {
+        "kind": "user_interaction",
+        "description": "For browser-based cross-origin exploitation against a locally running stack, the victim visits an untrusted origin that initiates a WebSocket connection to ws://localhost/ws/crypt/ while another user or session submits encrypt/decrypt jobs."
+      },
+      {
+        "kind": "network_routing",
+        "description": "The Nginx reverse proxy on port 80 (or crypt-processor on 127.0.0.1:8083) is reachable by the client or cross-origin browser request."
+      }
+    ],
+    "execution": {
+      "attacker_perspective": "Unauthenticated cross-origin webpage or client sending an HTTP WebSocket upgrade request with an untrusted Origin header (such as https://attacker.example) to /ws/crypt/ via Nginx or directly to /ws on port 8083.",
+      "payloads": [
+        "GET /ws/crypt/ HTTP/1.1 with Upgrade: websocket, Connection: Upgrade, and Origin: https://attacker.example",
+        "Browser JavaScript from https://attacker.example: new WebSocket('ws://localhost/ws/crypt/')"
+      ],
+      "instructions": [
+        "Inspect nginx/nginx.conf lines 42-73 to confirm /ws/crypt/ forwards Upgrade requests to http://crypt_processor/ws without rejecting non-allowlisted $http_origin values.",
+        "Inspect services/crypt-processor/src/main.rs lines 163-175 and 295-299 to verify Cors uses allow_any_origin().supports_credentials() and websocket() calls actix_ws::handle(&req, body)? without checking Origin.",
+        "Inspect services/crypt-processor/src/main.rs lines 110-153, 240, and 272 to verify any registered WebSocket client receives broadcast WebSocketResponse payloads."
+      ],
+      "observed_result": "Source verification confirms neither nginx/nginx.conf (/ws/crypt/) nor services/crypt-processor/src/main.rs (/ws) inspects or rejects the Origin header during WebSocket upgrade, actix-cors is configured with allow_any_origin().supports_credentials(), and every upgraded socket is inserted into WebSocketManager::connections to receive all broadcast encrypt/decrypt WebSocketResponse messages."
+    },
+    "remediation": {
+      "strategy": "Remove allow_any_origin() from crypt-processor, restrict CORS to explicit trusted origins, enforce strict Origin header validation inside the /ws handler before calling actix_ws::handle (returning 403 Forbidden for untrusted or missing Origin), and enforce the same $http_origin allowlist in Nginx location /ws/crypt/ while binding WebSocket connections to authenticated user sessions rather than global broadcast.",
+      "code_changes": [
+        {
+          "file_name": "services/crypt-processor/src/main.rs",
+          "fixed_code": "#[get(\"/ws\")]\nasync fn websocket(\n    req: HttpRequest,\n    body: web::Payload,\n    manager: web::Data<Arc<WebSocketManager>>,\n) -> Result<HttpResponse, Error> {\n    let origin = req.headers().get(actix_web::http::header::ORIGIN).and_then(|v| v.to_str().ok());\n    if origin != Some(\"http://localhost:5173\") {\n        return Ok(HttpResponse::Forbidden().finish());\n    }\n    let id = Uuid::new_v4().to_string();\n    let (response, mut session, mut msg_stream) = actix_ws::handle(&req, body)?;\n    let (tx, mut rx) = mpsc::channel(64);\n    manager.add_connection(id.clone(), tx).await;\n    Ok(response)\n}"
+        },
+        {
+          "file_name": "nginx/nginx.conf",
+          "fixed_code": "location /ws/crypt/ {\n    if ($http_origin !~* \"^http://localhost:5173$\") {\n        return 403;\n    }\n    proxy_pass http://crypt_processor/ws;\n    proxy_http_version 1.1;\n    proxy_set_header Upgrade $http_upgrade;\n    proxy_set_header Connection \"upgrade\";\n}"
+        }
+      ]
+    },
+    "severity": {
+      "likelihood": {
+        "score": "medium",
+        "reason": "Exploitation requires the target Nginx/crypt-processor endpoint to be reachable and an active user/session to trigger encryption or decryption while an untrusted origin connects, but no authentication or Origin check blocks connection."
+      },
+      "impact": {
+        "score": "medium",
+        "reason": "Any connected cross-origin WebSocket client receives broadcast WebSocketResponse messages containing ciphertext and decrypted plaintext processed by crypt-processor."
+      },
+      "overall_severity": "medium"
+    },
+    "confidence": {
+      "score": "high",
+      "reason": "Direct inspection of services/crypt-processor/src/main.rs, nginx/nginx.conf, services/key-gate/src/main.rs, and frontend/src/composables/useWebSocket.js establishes the complete missing Origin check, permissive credentialed CORS configuration, and broadcast sink."
+    }
+  }
+]

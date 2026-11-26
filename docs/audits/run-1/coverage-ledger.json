@@ -1,0 +1,940 @@
+[
+  {
+    "coverage_id": "Cargo.toml%23workspace::.gitignore%23%2FCargo.lock::profile%2Fquick%2Fall-in-scope-subsystems::SUPPLY-CHAIN-AND-RELEASE.md%23Dependency%20source%20and%20namespace%20confusion",
+    "canonical_refs": {
+      "surface": "Cargo.toml#workspace",
+      "boundary": ".gitignore#/Cargo.lock",
+      "subsystem": "profile/quick/all-in-scope-subsystems",
+      "attack_class": "SUPPLY-CHAIN-AND-RELEASE.md#Dependency source and namespace confusion"
+    },
+    "surface": "Cargo workspace manifests, frontend dependencies, and runtime startup scripts",
+    "boundary": "Dependency lockfile policy (.gitignore) and runtime secret injection (dev-start.sh)",
+    "subsystem": "profile/quick/all-in-scope-subsystems",
+    "attack_class": "SUPPLY-CHAIN-AND-RELEASE.md#Dependency source and namespace confusion",
+    "starting_paths": [
+      "Cargo.toml",
+      ".gitignore",
+      "backend/Cargo.toml",
+      "services/crypt-gate/Cargo.toml",
+      "services/crypt-processor/Cargo.toml",
+      "services/jwt-validator/Cargo.toml",
+      "services/key-gate/Cargo.toml",
+      "frontend/package.json",
+      "dev-start.sh"
+    ],
+    "ordinary_attack_class_block": "ATTACK-CLASSES.md#Obvious things",
+    "selected_companion_blocks": [
+      "SUPPLY-CHAIN-AND-RELEASE.md#Core discipline",
+      "SUPPLY-CHAIN-AND-RELEASE.md#Dependency source and namespace confusion",
+      "SUPPLY-CHAIN-AND-RELEASE.md#Universal moves",
+      "SUPPLY-CHAIN-AND-RELEASE.md#Validation rules"
+    ],
+    "excluded_blocks": [
+      {
+        "block": "AI-AND-LLM.md#Core discipline",
+        "reason": "Repository contains no LLM, RAG, agent, or MCP server/client code."
+      },
+      {
+        "block": "MEMORY-SAFETY-AND-BINARY.md#Core discipline",
+        "reason": "All Rust crates contain zero unsafe blocks and no FFI/binary loader code."
+      }
+    ],
+    "prior_status": "none",
+    "attempts": [],
+    "wave": 1,
+    "status": "candidate",
+    "agent_id": "hunter-client-supply",
+    "reviewed_paths": [
+      ".gitignore",
+      "Cargo.toml",
+      "backend/Cargo.toml",
+      "backend/src/crypt.rs",
+      "dev-start.sh",
+      "frontend/.gitignore",
+      "frontend/package.json",
+      "services/crypt-gate/Cargo.toml",
+      "services/crypt-processor/Cargo.toml",
+      "services/jwt-validator/Cargo.toml",
+      "services/key-gate/Cargo.toml"
+    ],
+    "local_checks": [
+      {
+        "agent_id": "hunter-client-supply",
+        "reviewed_paths": [
+          ".gitignore",
+          "Cargo.toml",
+          "backend/Cargo.toml",
+          "backend/src/crypt.rs",
+          "dev-start.sh",
+          "services/crypt-gate/Cargo.toml",
+          "services/crypt-processor/Cargo.toml",
+          "services/jwt-validator/Cargo.toml",
+          "services/key-gate/Cargo.toml"
+        ],
+        "invariant": "Workspace builds must pin resolved direct and transitive dependencies and checksums via a committed Cargo.lock or offline vendored source",
+        "method": "source",
+        "result": ".gitignore:3 ignores /Cargo.lock and no Cargo.lock or .cargo/config.toml vendoring config exists; manifests use caret ranges including rsa 0.9.7 and mismatched lapin 2.5.0 vs 2.3; dev-start.sh runs cargo run without --locked.",
+        "artifact": null
+      },
+      {
+        "agent_id": "hunter-client-supply",
+        "reviewed_paths": [
+          ".gitignore",
+          "dev-start.sh",
+          "frontend/.gitignore",
+          "frontend/package.json"
+        ],
+        "invariant": "Frontend package installation and local startup scripts must enforce lockfile integrity and avoid unsafe local process/temp-file practices",
+        "method": "source",
+        "result": "frontend/pnpm-lock.yaml is committed despite root .gitignore:4, while dev-start.sh:134 runs pnpm install without --frozen-lockfile and chains pnpm run watch && pnpm dev.",
+        "artifact": null
+      },
+      {
+        "agent_id": "verifier-client-nv",
+        "reviewed_paths": [
+          ".gitignore",
+          "Cargo.toml",
+          "backend/Cargo.toml",
+          "services/crypt-gate/Cargo.toml",
+          "services/crypt-processor/Cargo.toml",
+          "services/jwt-validator/Cargo.toml",
+          "services/key-gate/Cargo.toml",
+          "dev-start.sh"
+        ],
+        "invariant": "Workspace Rust builds pin exact resolved dependency versions and cryptographic checksums via a committed Cargo.lock and enforce --locked resolution.",
+        "method": "source",
+        "result": "Verified /Cargo.lock is ignored by .gitignore and absent from git, workspace Cargo.toml manifests use floating caret versions, and dev-start.sh invokes cargo run without --locked; retained as needs_validation due to missing Cargo.lock and offline/network restriction preventing dependency-tree resolution and CVE advisory verification.",
+        "artifact": null
+      }
+    ],
+    "result_fingerprints": [
+      "Cargo.toml::missing-cargo-lock-unpinned-resolution"
+    ],
+    "unresolved": [],
+    "hardening_notes": [
+      "dev-start.sh:134 runs pnpm install without --frozen-lockfile (and chains pnpm run watch && pnpm dev where watch blocks), uses predictable /tmp/dev-*.pid files, and invokes sudo process/nginx commands; commit Cargo.lock and use cargo --locked."
+    ]
+  },
+  {
+    "coverage_id": "backend%2Fsrc%2Fcrypt.rs%23CryptService%3A%3Adecrypt_data::backend%2Fsrc%2Fcrypt.rs%23Pkcs1v15Encrypt::profile%2Fquick%2Fall-in-scope-subsystems::ATTACK-CLASSES.md%23Cryptography%20and%20secrets",
+    "canonical_refs": {
+      "surface": "backend/src/crypt.rs#CryptService::decrypt_data",
+      "boundary": "backend/src/crypt.rs#Pkcs1v15Encrypt",
+      "subsystem": "profile/quick/all-in-scope-subsystems",
+      "attack_class": "ATTACK-CLASSES.md#Cryptography and secrets"
+    },
+    "surface": "Hybrid RSA-2048 + AES-256-GCM encryption and decryption library API",
+    "boundary": "PKCS#1 v1.5 RSA key unwrapping, key consistency across services, and stage-specific error propagation",
+    "subsystem": "profile/quick/all-in-scope-subsystems",
+    "attack_class": "ATTACK-CLASSES.md#Cryptography and secrets",
+    "starting_paths": [
+      "backend/src/crypt.rs",
+      "backend/src/lib.rs",
+      "backend/Cargo.toml",
+      "services/crypt-processor/src/main.rs",
+      "services/key-gate/src/main.rs"
+    ],
+    "ordinary_attack_class_block": "ATTACK-CLASSES.md#Cryptography and secrets",
+    "selected_companion_blocks": [
+      "ATTACK-CLASSES.md#Feature abuse and data leakage"
+    ],
+    "excluded_blocks": [
+      {
+        "block": "DESKTOP-MOBILE-AND-LOCAL-IPC.md#Core discipline",
+        "reason": "Target is a web microservice backend, not a desktop/mobile local IPC application."
+      }
+    ],
+    "prior_status": "none",
+    "attempts": [],
+    "wave": 1,
+    "status": "candidate",
+    "agent_id": "hunter-crypto-avail",
+    "reviewed_paths": [
+      "backend/Cargo.toml",
+      "backend/src/crypt.rs",
+      "nginx/nginx.conf",
+      "services/crypt-gate/src/main.rs",
+      "services/crypt-processor/src/error.rs",
+      "services/crypt-processor/src/main.rs",
+      "services/key-gate/src/main.rs"
+    ],
+    "local_checks": [
+      {
+        "agent_id": "hunter-crypto-avail",
+        "reviewed_paths": [
+          "backend/src/crypt.rs",
+          "services/crypt-processor/src/main.rs",
+          "services/crypt-gate/src/main.rs",
+          "nginx/nginx.conf"
+        ],
+        "invariant": "Asymmetric encryption must use IND-CCA2 padding (e.g., OAEP) and must not expose stage-differentiated decryption/padding errors to callers.",
+        "method": "source",
+        "result": "FAILED: CryptService uses rsa::Pkcs1v15Encrypt (backend/src/crypt.rs:69,101) and emits distinct stage error strings (lines 93-113) propagated verbatim in WebSocketResponse.error (services/crypt-processor/src/main.rs:50-55).",
+        "artifact": null
+      },
+      {
+        "agent_id": "hunter-crypto-avail",
+        "reviewed_paths": [
+          "backend/src/crypt.rs",
+          "services/key-gate/src/main.rs",
+          "services/crypt-processor/src/main.rs"
+        ],
+        "invariant": "Key distribution and decryption services must share a consistent, persisted keypair rather than generating independent ephemeral keys at startup.",
+        "method": "source",
+        "result": "FAILED: Both key-gate (line 74) and crypt-processor (line 314) invoke CryptService::new(), creating two unrelated ephemeral RSA-2048 keypairs in memory.",
+        "artifact": null
+      },
+      {
+        "agent_id": "hunter-crypto-avail",
+        "reviewed_paths": [
+          "backend/src/crypt.rs",
+          "backend/Cargo.toml"
+        ],
+        "invariant": "Symmetric keys, plaintext buffers, and private key material must be zeroized on drop and generated from an OS CSPRNG.",
+        "method": "source",
+        "result": "FAILED: aes_key (lines 58,100) and decrypted plaintext (line 108) are not zeroized, and thread_rng() is used at lines 41,59,63,68.",
+        "artifact": null
+      },
+      {
+        "agent_id": "verifier-crypto-avail",
+        "reviewed_paths": [
+          "backend/Cargo.toml",
+          "backend/src/crypt.rs",
+          "nginx/nginx.conf",
+          "services/crypt-gate/src/main.rs",
+          "services/crypt-processor/src/error.rs",
+          "services/crypt-processor/src/main.rs",
+          "services/key-gate/src/main.rs"
+        ],
+        "invariant": "RSA PKCS#1 v1.5 decryption must not expose padding/length error oracles, asymmetric keys shared across services must match and persist across restarts, and secret buffer claims must establish an application-reachable trust boundary.",
+        "method": "source",
+        "result": "Verified Unit A candidates from source: confirmed crypto-pkcs1v15-error-oracle (medium) and crypto-ephemeral-mismatched-rsa-keys (medium); rejected crypto-missing-zeroize-secret-buffers because safe Rust exposes no memory-disclosure boundary and residual memory requires out-of-scope host access (retained as defense-in-depth hardening).",
+        "artifact": null
+      }
+    ],
+    "result_fingerprints": [
+      "crypto-pkcs1v15-error-oracle",
+      "crypto-ephemeral-mismatched-rsa-keys",
+      "crypto-missing-zeroize-secret-buffers"
+    ],
+    "unresolved": [],
+    "hardening_notes": [
+      "Replace rand::thread_rng() in backend/src/crypt.rs (lines 41,59,63,68) with OsRng directly.",
+      "Wrap AES key and decrypted plaintext buffers in zeroize::Zeroizing as defense-in-depth against host memory inspection or core dumps."
+    ]
+  },
+  {
+    "coverage_id": "dev-start.sh%23PID_FILE_CLEANUP_AND_WRITE::dev-start.sh%23%2Ftmp%2Fdev-%2A.pid::profile%2Fquick%2Fall-in-scope-subsystems::ATTACK-CLASSES.md%23Resource%20and%20file%20handling",
+    "canonical_refs": {
+      "surface": "dev-start.sh#PID_FILE_CLEANUP_AND_WRITE",
+      "boundary": "dev-start.sh#/tmp/dev-*.pid",
+      "subsystem": "profile/quick/all-in-scope-subsystems",
+      "attack_class": "ATTACK-CLASSES.md#Resource and file handling"
+    },
+    "surface": "Local development startup script PID file handling",
+    "boundary": "Predictable /tmp/dev-*.pid read/write and unquoted kill invocation",
+    "subsystem": "profile/quick/all-in-scope-subsystems",
+    "attack_class": "ATTACK-CLASSES.md#Resource and file handling",
+    "starting_paths": [
+      "dev-start.sh"
+    ],
+    "ordinary_attack_class_block": "ATTACK-CLASSES.md#Resource and file handling",
+    "selected_companion_blocks": [],
+    "excluded_blocks": [
+      {
+        "block": "CLOUD-AND-DEPLOYMENT.md#Host or control-plane capability exposure",
+        "reason": "dev-start.sh is a local developer startup script rather than a container, Kubernetes, or cloud deployment manifest."
+      }
+    ],
+    "prior_status": "none",
+    "attempts": [],
+    "wave": 1,
+    "status": "deferred",
+    "agent_id": null,
+    "reviewed_paths": [],
+    "local_checks": [],
+    "result_fingerprints": [],
+    "unresolved": [
+      "quick_profile_final_critic: dev-start.sh was unmapped in Wave 1 and reads/writes predictable /tmp/dev-*.pid files (lines 13-18, 141-144, 197) without mktemp/O_EXCL or PID validation."
+    ]
+  },
+  {
+    "coverage_id": "frontend%2Fsrc%2Fstores%2Fauth.js%23useAuthStore::frontend%2Fsrc%2Fcomposables%2FuseWebSocket.js%23useWebSocket::profile%2Fquick%2Fall-in-scope-subsystems::CLIENT-SIDE.md%23Browser-storage%20disclosure%20and%20stale%20authorization",
+    "canonical_refs": {
+      "surface": "frontend/src/stores/auth.js#useAuthStore",
+      "boundary": "frontend/src/composables/useWebSocket.js#useWebSocket",
+      "subsystem": "profile/quick/all-in-scope-subsystems",
+      "attack_class": "CLIENT-SIDE.md#Browser-storage disclosure and stale authorization"
+    },
+    "surface": "Vue 3 SPA browser storage, cookie lifecycle, and client-side state",
+    "boundary": "JS-accessible auth_token/public_key cookies, client-only route guards, and console logging",
+    "subsystem": "profile/quick/all-in-scope-subsystems",
+    "attack_class": "CLIENT-SIDE.md#Browser-storage disclosure and stale authorization",
+    "starting_paths": [
+      "frontend/src/stores/auth.js",
+      "frontend/src/router/index.js",
+      "frontend/src/services/cryptService.js",
+      "frontend/src/composables/useWebSocket.js",
+      "frontend/src/pages/HomePage.vue",
+      "frontend/src/pages/LoginPage.vue",
+      "frontend/src/utils/axios.js"
+    ],
+    "ordinary_attack_class_block": null,
+    "selected_companion_blocks": [
+      "CLIENT-SIDE.md#Core discipline",
+      "CLIENT-SIDE.md#Browser-storage disclosure and stale authorization",
+      "CLIENT-SIDE.md#DOM-based XSS",
+      "CLIENT-SIDE.md#Universal moves",
+      "CLIENT-SIDE.md#Validation rules"
+    ],
+    "excluded_blocks": [
+      {
+        "block": "CLIENT-SIDE.md#Service-worker registration and scope takeover",
+        "reason": "No service worker registration or worker script exists in frontend/."
+      },
+      {
+        "block": "CLIENT-SIDE.md#postMessage origin and source trust",
+        "reason": "No window.postMessage listeners or senders exist in frontend/."
+      }
+    ],
+    "prior_status": "none",
+    "attempts": [],
+    "wave": 1,
+    "status": "deferred",
+    "agent_id": null,
+    "reviewed_paths": [],
+    "local_checks": [],
+    "result_fingerprints": [],
+    "unresolved": [
+      "quick_profile_final_critic: Vue SPA client storage and cookie lifecycle unit added by final critic under quick profile early stop."
+    ]
+  },
+  {
+    "coverage_id": "nginx%2Fnginx.conf%23server%3A80::services%2Fcrypt-processor%2Fsrc%2Fmain.rs%23Cors::profile%2Fquick%2Fall-in-scope-subsystems::CLIENT-SIDE.md%23Credentialed%20CORS%20trust",
+    "canonical_refs": {
+      "surface": "nginx/nginx.conf#server:80",
+      "boundary": "services/crypt-processor/src/main.rs#Cors",
+      "subsystem": "profile/quick/all-in-scope-subsystems",
+      "attack_class": "CLIENT-SIDE.md#Credentialed CORS trust"
+    },
+    "surface": "Nginx HTTP/WS reverse proxy, CORS headers, and Vue 3 SPA client",
+    "boundary": "Origin enforcement, credentialed CORS, WebSocket Origin validation, and browser token/transport posture",
+    "subsystem": "profile/quick/all-in-scope-subsystems",
+    "attack_class": "CLIENT-SIDE.md#Credentialed CORS trust",
+    "starting_paths": [
+      "nginx/nginx.conf",
+      "services/crypt-processor/src/main.rs",
+      "services/key-gate/src/main.rs",
+      "frontend/src/stores/auth.js",
+      "frontend/src/services/cryptService.js",
+      "frontend/src/composables/useWebSocket.js",
+      "frontend/src/pages/LoginPage.vue",
+      "frontend/src/pages/HomePage.vue"
+    ],
+    "ordinary_attack_class_block": "ATTACK-CLASSES.md#Obvious things",
+    "selected_companion_blocks": [
+      "CLIENT-SIDE.md#Core discipline",
+      "CLIENT-SIDE.md#Credentialed CORS trust",
+      "CLIENT-SIDE.md#Cross-site WebSocket request use",
+      "CLIENT-SIDE.md#Universal moves",
+      "CLIENT-SIDE.md#Validation rules",
+      "WEB-PROTOCOL-AND-AUTH.md#Core discipline",
+      "WEB-PROTOCOL-AND-AUTH.md#Cookie scope and transport",
+      "WEB-PROTOCOL-AND-AUTH.md#Universal moves",
+      "WEB-PROTOCOL-AND-AUTH.md#Validation rules"
+    ],
+    "excluded_blocks": [
+      {
+        "block": "CLIENT-SIDE.md#Service-worker registration and scope takeover",
+        "reason": "Frontend registers no service worker."
+      }
+    ],
+    "prior_status": "none",
+    "attempts": [],
+    "wave": 1,
+    "status": "candidate",
+    "agent_id": "hunter-client-supply",
+    "reviewed_paths": [
+      "frontend/index.html",
+      "frontend/src/App.vue",
+      "frontend/src/composables/useWebSocket.js",
+      "frontend/src/main.js",
+      "frontend/src/pages/HomePage.vue",
+      "frontend/src/pages/LoginPage.vue",
+      "frontend/src/router/index.js",
+      "frontend/src/services/cryptService.js",
+      "frontend/src/stores/auth.js",
+      "frontend/src/utils/axios.js",
+      "nginx/nginx.conf",
+      "services/crypt-processor/src/main.rs",
+      "services/key-gate/src/main.rs"
+    ],
+    "local_checks": [
+      {
+        "agent_id": "hunter-client-supply",
+        "reviewed_paths": [
+          "nginx/nginx.conf",
+          "services/crypt-processor/src/main.rs",
+          "services/key-gate/src/main.rs"
+        ],
+        "invariant": "Credentialed HTTP CORS responses must not reflect untrusted origins alongside sensitive cross-origin responses or ambient-credential state mutations",
+        "method": "source",
+        "result": "crypt-processor:295-299 configures allow_any_origin().supports_credentials(); key-gate:80-90 uses Cors::permissive().allowed_origin(...); nginx strips upstream CORS on /api/auth/ and /api/crypt/ but omits proxy_hide_header on /ws/crypt/.",
+        "artifact": null
+      },
+      {
+        "agent_id": "hunter-client-supply",
+        "reviewed_paths": [
+          "frontend/src/composables/useWebSocket.js",
+          "nginx/nginx.conf",
+          "services/crypt-processor/src/main.rs"
+        ],
+        "invariant": "WebSocket upgrade handlers serving sensitive broadcast data must validate the Origin header or require a channel-specific authentication token",
+        "method": "source",
+        "result": "Neither nginx/nginx.conf:42-73 nor crypt-processor:164-221 inspects the Origin header or enforces authentication on GET /ws.",
+        "artifact": null
+      },
+      {
+        "agent_id": "hunter-client-supply",
+        "reviewed_paths": [
+          "frontend/src/composables/useWebSocket.js",
+          "frontend/src/services/cryptService.js",
+          "frontend/src/stores/auth.js",
+          "frontend/src/utils/axios.js",
+          "nginx/nginx.conf"
+        ],
+        "invariant": "Credentials, Bearer tokens, and cryptographic payloads must traverse TLS-protected HTTPS/WSS channels rather than cleartext HTTP/WS",
+        "method": "source",
+        "result": "nginx/nginx.conf:31 listens only on port 80 and frontend hardcodes http://localhost and ws://localhost; external TLS termination is outside repository source.",
+        "artifact": null
+      },
+      {
+        "agent_id": "hunter-client-supply",
+        "reviewed_paths": [
+          "frontend/index.html",
+          "frontend/src/App.vue",
+          "frontend/src/main.js",
+          "frontend/src/pages/HomePage.vue",
+          "frontend/src/pages/LoginPage.vue",
+          "frontend/src/router/index.js",
+          "frontend/src/stores/auth.js",
+          "nginx/nginx.conf"
+        ],
+        "invariant": "Frontend rendering and routing must not pass attacker-controlled sources into DOM XSS or unsafe navigation sinks, and proxy/client security controls must be assessed",
+        "method": "source",
+        "result": "No v-html, innerHTML, eval, or unsafe redirect sinks found in Vue templates/router; auth.js uses JS-readable cookies; nginx lacks CSP/HSTS/X-Frame-Options/rate limiting.",
+        "artifact": null
+      },
+      {
+        "agent_id": "verifier-client-nv",
+        "reviewed_paths": [
+          "nginx/nginx.conf",
+          "services/crypt-processor/src/main.rs",
+          "services/key-gate/src/main.rs",
+          "frontend/src/composables/useWebSocket.js",
+          "frontend/src/stores/auth.js",
+          "frontend/src/services/cryptService.js",
+          "frontend/src/utils/axios.js"
+        ],
+        "invariant": "WebSocket upgrades and HTTP APIs enforce explicit Origin allowlists without wildcard-credential trust and protect authentication tokens and cryptographic payloads with transport encryption.",
+        "method": "source",
+        "result": "Confirmed source-complete missing Origin validation on /ws and allow_any_origin().supports_credentials() in services/crypt-processor/src/main.rs (proxied without Origin checks by nginx/nginx.conf); retained cleartext HTTP/WS transport as needs_validation because external TLS termination outside the repository cannot be observed from source.",
+        "artifact": null
+      }
+    ],
+    "result_fingerprints": [
+      "services/crypt-processor/src/main.rs::websocket/missing-origin-check",
+      "nginx/nginx.conf::cleartext-http-ws-transport"
+    ],
+    "unresolved": [],
+    "hardening_notes": [
+      "nginx/nginx.conf omits CSP, X-Frame-Options, X-Content-Type-Options, Referrer-Policy, HSTS, and limit_req rate limiting.",
+      "nginx/nginx.conf sets Access-Control-Allow-Headers: * with Allow-Credentials: true and omits proxy_hide_header on /ws/crypt/.",
+      "frontend/src/stores/auth.js stores auth_token in JS-readable cookie; LoginPage.vue loads external Unsplash image."
+    ]
+  },
+  {
+    "coverage_id": "services%2Fcrypt-gate%2Fsrc%2Fmain.rs%23POST%20%2Fencrypt%2C%2Fdecrypt::services%2Fjwt-validator%2Fsrc%2Fmain.rs%23main::profile%2Fquick%2Fall-in-scope-subsystems::ATTACK-CLASSES.md%23Access%20control",
+    "canonical_refs": {
+      "surface": "services/crypt-gate/src/main.rs#POST /encrypt,/decrypt",
+      "boundary": "services/jwt-validator/src/main.rs#main",
+      "subsystem": "profile/quick/all-in-scope-subsystems",
+      "attack_class": "ATTACK-CLASSES.md#Access control"
+    },
+    "surface": "POST /api/crypt/encrypt and POST /api/crypt/decrypt HTTP API endpoints",
+    "boundary": "Missing JWT authentication middleware in crypt-gate and unimplemented jwt-validator",
+    "subsystem": "profile/quick/all-in-scope-subsystems",
+    "attack_class": "ATTACK-CLASSES.md#Access control",
+    "starting_paths": [
+      "services/crypt-gate/src/main.rs",
+      "services/crypt-gate/src/middleware.rs",
+      "services/jwt-validator/src/main.rs",
+      "nginx/nginx.conf"
+    ],
+    "ordinary_attack_class_block": "ATTACK-CLASSES.md#Access control",
+    "selected_companion_blocks": [
+      "WEB-PROTOCOL-AND-AUTH.md#Core discipline",
+      "WEB-PROTOCOL-AND-AUTH.md#JWT verification and claim binding",
+      "WEB-PROTOCOL-AND-AUTH.md#Universal moves",
+      "WEB-PROTOCOL-AND-AUTH.md#Validation rules"
+    ],
+    "excluded_blocks": [
+      {
+        "block": "WEB-PROTOCOL-AND-AUTH.md#SAML signed-object and assertion binding",
+        "reason": "Application uses JWT only, not SAML."
+      }
+    ],
+    "prior_status": "none",
+    "attempts": [],
+    "wave": 1,
+    "status": "candidate",
+    "agent_id": "hunter-auth-api",
+    "reviewed_paths": [
+      "frontend/src/services/cryptService.js",
+      "nginx/nginx.conf",
+      "services/crypt-gate/Cargo.toml",
+      "services/crypt-gate/src/main.rs",
+      "services/crypt-gate/src/middleware.rs",
+      "services/crypt-processor/src/main.rs",
+      "services/jwt-validator/Cargo.toml",
+      "services/jwt-validator/src/main.rs"
+    ],
+    "local_checks": [
+      {
+        "agent_id": "hunter-auth-api",
+        "reviewed_paths": [
+          "services/crypt-gate/src/main.rs",
+          "services/crypt-gate/src/middleware.rs",
+          "services/jwt-validator/src/main.rs",
+          "services/jwt-validator/Cargo.toml",
+          "nginx/nginx.conf"
+        ],
+        "invariant": "POST /encrypt and POST /decrypt must enforce caller authentication via Nginx auth_request/jwt-validator or crypt-gate middleware before enqueuing jobs to RabbitMQ.",
+        "method": "source",
+        "result": "FAILED: nginx/nginx.conf:75-92 has no auth_request; jwt-validator is an empty Hello World stub; crypt-gate middleware.rs defines only ServiceError; /encrypt and /decrypt publish directly to RabbitMQ without checking Authorization.",
+        "artifact": null
+      },
+      {
+        "agent_id": "verifier-auth",
+        "reviewed_paths": [
+          "nginx/nginx.conf",
+          "services/jwt-validator/src/main.rs",
+          "services/jwt-validator/Cargo.toml",
+          "services/crypt-gate/Cargo.toml",
+          "services/crypt-gate/src/middleware.rs",
+          "services/crypt-gate/src/main.rs",
+          "services/crypt-processor/src/main.rs",
+          "frontend/src/services/cryptService.js"
+        ],
+        "invariant": "Every /encrypt and /decrypt request to crypt-gate must pass JWT authentication before publishing messages to RabbitMQ.",
+        "method": "source",
+        "result": "Confirmed violated: nginx /api/crypt/, crypt-gate /encrypt and /decrypt handlers, crypt-gate middleware.rs, and the empty jwt-validator stub perform zero authentication or JWT validation.",
+        "artifact": null
+      }
+    ],
+    "result_fingerprints": [
+      "crypt-gate.api.unauthenticated-encrypt-decrypt"
+    ],
+    "unresolved": []
+  },
+  {
+    "coverage_id": "services%2Fcrypt-gate%2Fsrc%2Fmain.rs%23RABBITMQ_URL::services%2Fcrypt-processor%2Fsrc%2Fmain.rs%23RABBITMQ_URL::profile%2Fquick%2Fall-in-scope-subsystems::PROTOCOLS-RPC-AND-MESSAGING.md%23Untrusted%20producer%20treated%20as%20control%20plane",
+    "canonical_refs": {
+      "surface": "services/crypt-gate/src/main.rs#RABBITMQ_URL",
+      "boundary": "services/crypt-processor/src/main.rs#RABBITMQ_URL",
+      "subsystem": "profile/quick/all-in-scope-subsystems",
+      "attack_class": "PROTOCOLS-RPC-AND-MESSAGING.md#Untrusted producer treated as control plane"
+    },
+    "surface": "RabbitMQ AMQP producer/consumer connection and queue definitions",
+    "boundary": "Hardcoded AMQP credentials, broker ACL visibility, and message provenance",
+    "subsystem": "profile/quick/all-in-scope-subsystems",
+    "attack_class": "PROTOCOLS-RPC-AND-MESSAGING.md#Untrusted producer treated as control plane",
+    "starting_paths": [
+      "services/crypt-gate/src/main.rs",
+      "services/crypt-processor/src/main.rs"
+    ],
+    "ordinary_attack_class_block": "ATTACK-CLASSES.md#Cryptography and secrets",
+    "selected_companion_blocks": [
+      "PROTOCOLS-RPC-AND-MESSAGING.md#Core discipline",
+      "PROTOCOLS-RPC-AND-MESSAGING.md#Untrusted producer treated as control plane",
+      "PROTOCOLS-RPC-AND-MESSAGING.md#Universal moves",
+      "PROTOCOLS-RPC-AND-MESSAGING.md#Validation rules"
+    ],
+    "excluded_blocks": [
+      {
+        "block": "AI-AND-LLM.md#Core discipline",
+        "reason": "RabbitMQ queues carry JSON encryption jobs, not model tool calls."
+      }
+    ],
+    "prior_status": "none",
+    "attempts": [],
+    "wave": 1,
+    "status": "candidate",
+    "agent_id": "hunter-ws-msg",
+    "reviewed_paths": [
+      "services/crypt-gate/src/main.rs",
+      "services/crypt-processor/src/main.rs"
+    ],
+    "local_checks": [
+      {
+        "agent_id": "hunter-ws-msg",
+        "reviewed_paths": [
+          "services/crypt-gate/src/main.rs",
+          "services/crypt-processor/src/main.rs"
+        ],
+        "invariant": "Message broker credentials must not be hardcoded in source, and consumers must verify producer identity/provenance rather than executing arbitrary unsigned queue messages.",
+        "method": "source",
+        "result": "Confirmed hardcoded RABBITMQ_URL = \"amqp://cryptuser:cryptpass@localhost:5672\" in both services and unsigned JSON payload dispatch; broker bind address and ACLs are outside the repository.",
+        "artifact": null
+      },
+      {
+        "agent_id": "verifier-ws-msg",
+        "reviewed_paths": [
+          "services/crypt-gate/src/main.rs",
+          "services/crypt-processor/src/main.rs"
+        ],
+        "invariant": "Message broker connections must not rely on hardcoded static credentials, and crypt-processor must not treat unauthenticated/unsigned queue messages from RabbitMQ as trusted cryptographic operations without broker ACLs or message authentication.",
+        "method": "source",
+        "result": "Source confirms hardcoded AMQP URI amqp://cryptuser:cryptpass@localhost:5672 in both crypt-gate and crypt-processor and confirms crypt-processor executes encrypt/decrypt operations based solely on unsigned JSON CryptMessage payloads from encrypt_queue/decrypt_queue; actual network reachability, active broker credentials, and queue ACLs depend on external RabbitMQ deployment configuration not present in the repository (needs_validation).",
+        "artifact": null
+      }
+    ],
+    "result_fingerprints": [
+      "crypt-gate-processor/rabbitmq-hardcoded-creds-unauthenticated-producer"
+    ],
+    "unresolved": []
+  },
+  {
+    "coverage_id": "services%2Fcrypt-processor%2Fsrc%2Fmain.rs%23GET%20%2Fws::services%2Fcrypt-processor%2Fsrc%2Fmain.rs%23WebSocketManager::profile%2Fquick%2Fall-in-scope-subsystems::PROTOCOLS-RPC-AND-MESSAGING.md%23Callback%20and%20reply-correlation%20confusion",
+    "canonical_refs": {
+      "surface": "services/crypt-processor/src/main.rs#GET /ws",
+      "boundary": "services/crypt-processor/src/main.rs#WebSocketManager",
+      "subsystem": "profile/quick/all-in-scope-subsystems",
+      "attack_class": "PROTOCOLS-RPC-AND-MESSAGING.md#Callback and reply-correlation confusion"
+    },
+    "surface": "GET /ws/crypt/ WebSocket endpoint and response correlation",
+    "boundary": "Unauthenticated WebSocket upgrade and global broadcast/pending_messages delivery",
+    "subsystem": "profile/quick/all-in-scope-subsystems",
+    "attack_class": "PROTOCOLS-RPC-AND-MESSAGING.md#Callback and reply-correlation confusion",
+    "starting_paths": [
+      "services/crypt-processor/src/main.rs",
+      "nginx/nginx.conf",
+      "frontend/src/composables/useWebSocket.js"
+    ],
+    "ordinary_attack_class_block": "ATTACK-CLASSES.md#Access control",
+    "selected_companion_blocks": [
+      "PROTOCOLS-RPC-AND-MESSAGING.md#Core discipline",
+      "PROTOCOLS-RPC-AND-MESSAGING.md#Callback and reply-correlation confusion",
+      "PROTOCOLS-RPC-AND-MESSAGING.md#Universal moves",
+      "PROTOCOLS-RPC-AND-MESSAGING.md#Validation rules",
+      "DATA-ISOLATION-AND-LIFECYCLE.md#Core discipline",
+      "DATA-ISOLATION-AND-LIFECYCLE.md#Missing tenant or owner enforcement",
+      "DATA-ISOLATION-AND-LIFECYCLE.md#Universal moves",
+      "DATA-ISOLATION-AND-LIFECYCLE.md#Validation rules",
+      "CLIENT-SIDE.md#Cross-site WebSocket request use"
+    ],
+    "excluded_blocks": [
+      {
+        "block": "DATA-ISOLATION-AND-LIFECYCLE.md#Export and backup scope expansion",
+        "reason": "Application has no export or backup functionality."
+      }
+    ],
+    "prior_status": "none",
+    "attempts": [],
+    "wave": 1,
+    "status": "candidate",
+    "agent_id": "hunter-ws-msg",
+    "reviewed_paths": [
+      "frontend/src/composables/useWebSocket.js",
+      "nginx/nginx.conf",
+      "services/crypt-processor/src/main.rs"
+    ],
+    "local_checks": [
+      {
+        "agent_id": "hunter-ws-msg",
+        "reviewed_paths": [
+          "frontend/src/composables/useWebSocket.js",
+          "nginx/nginx.conf",
+          "services/crypt-processor/src/main.rs"
+        ],
+        "invariant": "WebSocket upgrade must authenticate the caller and bind reply delivery and offline replay to the originating principal rather than broadcasting or replaying all results to any connected client.",
+        "method": "source",
+        "result": "Confirmed unauthenticated GET /ws upgrade, WebSocketManager::broadcast_message fanning out to all connections, and add_connection replaying pending_messages to the next connecting client.",
+        "artifact": null
+      },
+      {
+        "agent_id": "verifier-ws-msg",
+        "reviewed_paths": [
+          "nginx/nginx.conf",
+          "services/crypt-processor/src/main.rs",
+          "frontend/src/composables/useWebSocket.js"
+        ],
+        "invariant": "WebSocket connections to /ws/crypt/ and /ws must authenticate the caller and deliver operation responses exclusively to the originating authenticated principal/session rather than broadcasting all results or replaying pending_messages across clients.",
+        "method": "source",
+        "result": "Confirmed from source: nginx/nginx.conf proxies /ws/crypt/ to crypt-processor /ws without authentication; GET /ws performs no token or session verification, configures permissive CORS, broadcasts every encrypt/decrypt WebSocketResponse to all connected clients via WebSocketManager::broadcast_message, and replays all queued pending_messages to the next connecting client in add_connection.",
+        "artifact": null
+      }
+    ],
+    "result_fingerprints": [
+      "crypt-processor/ws-unauthenticated-broadcast-and-pending-replay"
+    ],
+    "unresolved": []
+  },
+  {
+    "coverage_id": "services%2Fcrypt-processor%2Fsrc%2Fmain.rs%23handle_decrypt_messages::backend%2Fsrc%2Fcrypt.rs%23Nonce%3A%3Afrom_slice::profile%2Fquick%2Fall-in-scope-subsystems::RESOURCE-EXHAUSTION-AND-AVAILABILITY.md%23Reachable%20fatal%20error%20or%20deadlock",
+    "canonical_refs": {
+      "surface": "services/crypt-processor/src/main.rs#handle_decrypt_messages",
+      "boundary": "backend/src/crypt.rs#Nonce::from_slice",
+      "subsystem": "profile/quick/all-in-scope-subsystems",
+      "attack_class": "RESOURCE-EXHAUSTION-AND-AVAILABILITY.md#Reachable fatal error or deadlock"
+    },
+    "surface": "Decrypt consumer task, WebSocketManager buffering, and RabbitMQ delivery handling",
+    "boundary": "Untrusted nonce slice assertion, unmonitored Tokio tasks, unbounded buffers, and HoL blocking",
+    "subsystem": "profile/quick/all-in-scope-subsystems",
+    "attack_class": "RESOURCE-EXHAUSTION-AND-AVAILABILITY.md#Reachable fatal error or deadlock",
+    "starting_paths": [
+      "services/crypt-processor/src/main.rs",
+      "backend/src/crypt.rs",
+      "services/crypt-gate/src/main.rs"
+    ],
+    "ordinary_attack_class_block": null,
+    "selected_companion_blocks": [
+      "RESOURCE-EXHAUSTION-AND-AVAILABILITY.md#Core discipline",
+      "RESOURCE-EXHAUSTION-AND-AVAILABILITY.md#Reachable fatal error or deadlock",
+      "RESOURCE-EXHAUSTION-AND-AVAILABILITY.md#Unbounded buffering and cardinality",
+      "RESOURCE-EXHAUSTION-AND-AVAILABILITY.md#Poison-record and head-of-line blocking",
+      "RESOURCE-EXHAUSTION-AND-AVAILABILITY.md#Universal moves",
+      "RESOURCE-EXHAUSTION-AND-AVAILABILITY.md#Validation rules"
+    ],
+    "excluded_blocks": [
+      {
+        "block": "RESOURCE-EXHAUSTION-AND-AVAILABILITY.md#Decompression and representation amplification",
+        "reason": "Application does not decompress archives or compressed payloads."
+      }
+    ],
+    "prior_status": "none",
+    "attempts": [],
+    "wave": 1,
+    "status": "candidate",
+    "agent_id": "hunter-crypto-avail",
+    "reviewed_paths": [
+      "backend/src/crypt.rs",
+      "nginx/nginx.conf",
+      "services/crypt-gate/src/main.rs",
+      "services/crypt-processor/src/main.rs"
+    ],
+    "local_checks": [
+      {
+        "agent_id": "hunter-crypto-avail",
+        "reviewed_paths": [
+          "services/crypt-processor/src/main.rs",
+          "backend/src/crypt.rs",
+          "services/crypt-gate/src/main.rs",
+          "nginx/nginx.conf"
+        ],
+        "invariant": "Untrusted inputs must be length-validated without panicking, and critical background consumer tasks must be supervised.",
+        "method": "source",
+        "result": "FAILED: Nonce::from_slice(&nonce) at backend/src/crypt.rs:109 panics if decoded nonce.len() != 12, killing unmonitored tokio::spawn(handle_decrypt_messages) task at services/crypt-processor/src/main.rs:341-345.",
+        "artifact": null
+      },
+      {
+        "agent_id": "hunter-crypto-avail",
+        "reviewed_paths": [
+          "services/crypt-processor/src/main.rs"
+        ],
+        "invariant": "In-memory message buffers and per-connection channels must be bounded to prevent OOM under disconnect or slow-consumer conditions.",
+        "method": "source",
+        "result": "FAILED: pending_messages Vec<String> (line 85,150) and mpsc::unbounded_channel() (line 172) are unbounded.",
+        "artifact": null
+      },
+      {
+        "agent_id": "hunter-crypto-avail",
+        "reviewed_paths": [
+          "services/crypt-processor/src/main.rs"
+        ],
+        "invariant": "Queue consumers must avoid long head-of-line sleeps and must ack or nack every delivery including malformed payloads.",
+        "method": "source",
+        "result": "FAILED: Nested retry sleeps block queue consumption for ~11s when no WS client is connected; invalid JSON deliveries are never acked or nacked.",
+        "artifact": null
+      },
+      {
+        "agent_id": "verifier-crypto-avail",
+        "reviewed_paths": [
+          "backend/src/crypt.rs",
+          "nginx/nginx.conf",
+          "services/crypt-gate/src/main.rs",
+          "services/crypt-processor/src/main.rs"
+        ],
+        "invariant": "Untrusted HTTP, WebSocket, and RabbitMQ inputs must be length-validated, bounded in memory, acknowledged/rejected deterministically, and processed without panicking shared consumer tasks or causing multi-second head-of-line stalls.",
+        "method": "source",
+        "result": "Verified Unit B candidates from source: confirmed avail-nonce-slice-panic-kills-decrypt-consumer (high), avail-unbounded-ws-queues-oom (high), and avail-rabbitmq-hol-retry-sleep-and-missing-nack (medium) with exact entrypoints, controls, and bounds gaps.",
+        "artifact": null
+      }
+    ],
+    "result_fingerprints": [
+      "avail-nonce-slice-panic-kills-decrypt-consumer",
+      "avail-unbounded-ws-queues-oom",
+      "avail-rabbitmq-hol-retry-sleep-and-missing-nack"
+    ],
+    "unresolved": [],
+    "hardening_notes": [
+      "Await or supervise encrypt_handle and decrypt_handle in services/crypt-processor/src/main.rs (lines 334-348)."
+    ]
+  },
+  {
+    "coverage_id": "services%2Fcrypt-processor%2Fsrc%2Fmain.rs%23process_message::services%2Fcrypt-processor%2Fsrc%2Fmain.rs%23stdout_logging::profile%2Fquick%2Fall-in-scope-subsystems::DATA-ISOLATION-AND-LIFECYCLE.md%23Analytics%2C%20logs%2C%20traces%2C%20and%20diagnostics%20as%20alternate%20readers",
+    "canonical_refs": {
+      "surface": "services/crypt-processor/src/main.rs#process_message",
+      "boundary": "services/crypt-processor/src/main.rs#stdout_logging",
+      "subsystem": "profile/quick/all-in-scope-subsystems",
+      "attack_class": "DATA-ISOLATION-AND-LIFECYCLE.md#Analytics, logs, traces, and diagnostics as alternate readers"
+    },
+    "surface": "crypt-processor message processing and WebSocket dispatch logging",
+    "boundary": "Plaintext confidentiality against stdout/log aggregation readers",
+    "subsystem": "profile/quick/all-in-scope-subsystems",
+    "attack_class": "DATA-ISOLATION-AND-LIFECYCLE.md#Analytics, logs, traces, and diagnostics as alternate readers",
+    "starting_paths": [
+      "services/crypt-processor/src/main.rs"
+    ],
+    "ordinary_attack_class_block": "ATTACK-CLASSES.md#Cryptography and secrets",
+    "selected_companion_blocks": [
+      "DATA-ISOLATION-AND-LIFECYCLE.md#Core discipline",
+      "DATA-ISOLATION-AND-LIFECYCLE.md#Analytics, logs, traces, and diagnostics as alternate readers",
+      "DATA-ISOLATION-AND-LIFECYCLE.md#Universal moves",
+      "DATA-ISOLATION-AND-LIFECYCLE.md#Validation rules"
+    ],
+    "excluded_blocks": [
+      {
+        "block": "DATA-ISOLATION-AND-LIFECYCLE.md#Soft-delete and tombstone bypass",
+        "reason": "Service is stateless with no database soft-delete lifecycle."
+      }
+    ],
+    "prior_status": "none",
+    "attempts": [],
+    "wave": 1,
+    "status": "candidate",
+    "agent_id": "hunter-ws-msg",
+    "reviewed_paths": [
+      "services/crypt-processor/src/main.rs"
+    ],
+    "local_checks": [
+      {
+        "agent_id": "hunter-ws-msg",
+        "reviewed_paths": [
+          "services/crypt-processor/src/main.rs"
+        ],
+        "invariant": "Sensitive plaintext inputs and decrypted outputs must not be emitted unredacted to stdout/logs where broader-access log readers or longer retention could disclose them.",
+        "method": "source",
+        "result": "Confirmed unredacted println! logging of CryptMessage and WebSocketResponse in process_message (lines 35,58), handle_encrypt_messages (line 233), and handle_decrypt_messages (line 266).",
+        "artifact": null
+      },
+      {
+        "agent_id": "verifier-ws-msg",
+        "reviewed_paths": [
+          "services/crypt-processor/src/main.rs"
+        ],
+        "invariant": "Sensitive plaintext inputs and decrypted outputs in CryptMessage and WebSocketResponse must not be emitted unredacted to stdout or diagnostic log sinks.",
+        "method": "source",
+        "result": "Confirmed from source: CryptMessage and WebSocketResponse derive Debug without redaction, process_message unconditionally executes println! on both the incoming CryptMessage (line 35) and outgoing WebSocketResponse (line 58), and handle_encrypt_messages (line 233) and handle_decrypt_messages (line 266) unconditionally print serialized response_json containing decrypted plaintexts to stdout.",
+        "artifact": null
+      }
+    ],
+    "result_fingerprints": [
+      "crypt-processor/stdout-plaintext-logging"
+    ],
+    "unresolved": []
+  },
+  {
+    "coverage_id": "services%2Fkey-gate%2Fsrc%2Fmain.rs%23POST%20%2Flogin::services%2Fkey-gate%2Fsrc%2Fmain.rs%23login::profile%2Fquick%2Fall-in-scope-subsystems::WEB-PROTOCOL-AND-AUTH.md%23JWT%20verification%20and%20claim%20binding",
+    "canonical_refs": {
+      "surface": "services/key-gate/src/main.rs#POST /login",
+      "boundary": "services/key-gate/src/main.rs#login",
+      "subsystem": "profile/quick/all-in-scope-subsystems",
+      "attack_class": "WEB-PROTOCOL-AND-AUTH.md#JWT verification and claim binding"
+    },
+    "surface": "POST /api/auth/login credential check and JWT issuance",
+    "boundary": "Credential verification and HS256 JWT signing secret loading",
+    "subsystem": "profile/quick/all-in-scope-subsystems",
+    "attack_class": "WEB-PROTOCOL-AND-AUTH.md#JWT verification and claim binding",
+    "starting_paths": [
+      "services/key-gate/src/main.rs",
+      "dev-start.sh",
+      "nginx/nginx.conf"
+    ],
+    "ordinary_attack_class_block": "ATTACK-CLASSES.md#Obvious things",
+    "selected_companion_blocks": [
+      "ATTACK-CLASSES.md#Cryptography and secrets",
+      "WEB-PROTOCOL-AND-AUTH.md#Core discipline",
+      "WEB-PROTOCOL-AND-AUTH.md#JWT verification and claim binding",
+      "WEB-PROTOCOL-AND-AUTH.md#Universal moves",
+      "WEB-PROTOCOL-AND-AUTH.md#Validation rules"
+    ],
+    "excluded_blocks": [
+      {
+        "block": "WEB-PROTOCOL-AND-AUTH.md#OAuth/OIDC request and callback binding",
+        "reason": "Authentication is username/password JSON login only without OAuth/OIDC."
+      }
+    ],
+    "prior_status": "none",
+    "attempts": [],
+    "wave": 1,
+    "status": "candidate",
+    "agent_id": "hunter-auth-api",
+    "reviewed_paths": [
+      "dev-start.sh",
+      "nginx/nginx.conf",
+      "services/jwt-validator/src/main.rs",
+      "services/key-gate/Cargo.toml",
+      "services/key-gate/src/main.rs"
+    ],
+    "local_checks": [
+      {
+        "agent_id": "hunter-auth-api",
+        "reviewed_paths": [
+          "services/key-gate/src/main.rs",
+          "nginx/nginx.conf"
+        ],
+        "invariant": "POST /login must verify credentials against a provisioned identity store rather than hardcoded source literals.",
+        "method": "source",
+        "result": "Failed: services/key-gate/src/main.rs:38 checks req.username == \"admin\" && req.password == \"password123\" and returns a signed JWT and RSA public key.",
+        "artifact": null
+      },
+      {
+        "agent_id": "hunter-auth-api",
+        "reviewed_paths": [
+          "services/key-gate/src/main.rs",
+          "dev-start.sh"
+        ],
+        "invariant": "JWT signing must require a provisioned high-entropy secret without falling back to a hardcoded literal.",
+        "method": "source",
+        "result": "Unresolved deployment gap: services/key-gate/src/main.rs:49 falls back to \"your-secret-key\" and dev-start.sh:82 omits JWT_SECRET; production env injection is outside repository.",
+        "artifact": null
+      },
+      {
+        "agent_id": "verifier-auth",
+        "reviewed_paths": [
+          "services/key-gate/src/main.rs",
+          "services/key-gate/Cargo.toml",
+          "dev-start.sh",
+          "nginx/nginx.conf",
+          "services/jwt-validator/src/main.rs"
+        ],
+        "invariant": "Login must authenticate against non-hardcoded credentials and fail closed rather than falling back to a hardcoded JWT signing secret.",
+        "method": "source",
+        "result": "Confirmed key-gate.login.hardcoded-credentials (admin/password123 at services/key-gate/src/main.rs:38); retained key-gate.login.jwt-secret-fallback as needs_validation because production JWT_SECRET environment configuration and any deployed verifier are outside the repository.",
+        "artifact": null
+      }
+    ],
+    "result_fingerprints": [
+      "key-gate.login.hardcoded-credentials",
+      "key-gate.login.jwt-secret-fallback"
+    ],
+    "unresolved": [
+      "Whether production deployment injects a strong JWT_SECRET into the key-gate environment or deploys an active JWT verifier is not visible in the repository."
+    ],
+    "hardening_notes": [
+      "services/key-gate/src/main.rs:27-31 omits iss, aud, and jti claims.",
+      "services/key-gate/src/main.rs:50,52 uses .unwrap() on JWT encode and Mutex::lock()."
+    ]
+  }
+]

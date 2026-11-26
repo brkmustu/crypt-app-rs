@@ -2,3 +2,4 @@
 /target
 /Cargo.lock
 /pnpm-lock.yaml
+/security-audit-skill
