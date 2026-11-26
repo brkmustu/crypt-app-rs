@@ -1,5 +1,7 @@
 # Leads Requiring Validation (`NEEDS VALIDATION`) — `crypt-app-rs` (`run-2` @ `228f1d7`)
 
+> **Live Runtime Update:** 12-check E2E runtime verification (Apache Iggy `v0.10.0`, all 4 Rust services, and Nginx HTTPS/WSS proxy) has been executed and documented in [LIVE-VALIDATION.md](LIVE-VALIDATION.md). Items 2 and 4 below are verified under local live TLS/broker conditions; Items 1 and 3 production/fault-injection aspects remain environment-level deployment checks.
+
 ---
 
 ## 1. `iggy-messaging/plaintext-tcp-default-creds-and-unsigned-jobs`

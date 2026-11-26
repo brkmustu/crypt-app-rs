@@ -23,6 +23,7 @@ Bu doküman, `crypt-app-rs` projesinin mimari modernizasyon, kriptografik güçl
   - `services/key-gate` & `crates/shared-auth`: `POST /login` Argon2id `Semaphore` eşzamanlılık sınırı, `POST /logout` `AuthenticatedUser` + `JWT_REVOCATION_FILE` (`jti` iptal deposu), `getrandom`+`create_new` atomik dosya yazımı ve UTF-8 güvenli header ayrıştırması eklendi.
   - `backend`: `KeyStore::load_metadata_from_file` gizli anahtarları okumadan yalnızca genel metadata ayrıştıracak şekilde yenilendi; `build_aad` `u32::try_from` kontrolü ve `create_new` geçici dosya güvenliği eklendi.
   - `dev-start.sh`, `.env.example`, `.gitignore`: Numerik PID doğrulaması, Nginx temiz kapatma, `JWT_REVOCATION_FILE` ve `/frontend/.env*` dışlaması eklendi.
+- [x] **Adım 9 (Canlı Çalışma Zamanı & E2E Doğrulama):** `apache/iggy:latest` (`Apache Iggy v0.10.0`), 4 Rust mikroservisi ve `nginx:alpine` (HTTPS/WSS `:443` + HSTS + `COOKIE_SECURE=true`) ile **12/12 canlı E2E kontrolü** geçti ([`docs/audits/run-2/LIVE-VALIDATION.md`](audits/run-2/LIVE-VALIDATION.md)). `docker-compose.yml` içine `seccomp:unconfined` ve `IGGY_NODE_ADVERTISED_ADDRESS` uyumluluk düzeltmeleri eklendi.
 
 ---
 
