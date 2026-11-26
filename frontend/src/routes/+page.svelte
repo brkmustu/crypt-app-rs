@@ -10,6 +10,7 @@
     logout
   } from '$lib/api.js';
   import { cacheVault, listCachedVaults, loadDeviceIdentity } from '$lib/device-store.js';
+  import { vaultCrypto } from '$lib/crypto-bridge.js';
   import { getPlatformInfo } from '$lib/runtime.js';
   import { createVaultSocket } from '$lib/ws.js';
   import { pushToast } from '$lib/toast.svelte.js';
@@ -72,6 +73,7 @@
     if (autoLockTimer) clearTimeout(autoLockTimer);
     autoLockTimer = setTimeout(() => {
       lockVaultsFn();
+      vaultCrypto.terminateWorker();
       pushToast('info', 'Otomatik Kilitleme', 'Hareketsizlik nedeniyle açık kasa anahtarları bellekten silindi.');
     }, AUTO_LOCK_MS);
   }
@@ -171,9 +173,16 @@
 
   async function handleLogout() {
     lockVaultsFn();
+    vaultCrypto.terminateWorker();
     socket.disconnect();
+    const uid = session?.username || null;
+    localDevice = null;
+    serverVaults = [];
+    pendingTransfers = [];
+    devices = [];
+    session = null;
     try {
-      await logout(session?.username || null);
+      await logout(uid);
       pushToast('info', 'Çıkış Yapıldı', 'Oturum ve jti anahtarı iptal edildi.');
     } catch (err) {
       pushToast('warn', 'Çıkış Uyarısı', err?.message || 'Sunucu çıkış onayı alınamadı.');

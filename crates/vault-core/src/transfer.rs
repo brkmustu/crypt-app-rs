@@ -6,7 +6,7 @@ use hkdf::Hkdf;
 use ml_kem::kem::{Decapsulate, Encapsulate};
 use ml_kem::ml_kem_1024::Ciphertext as MlKemCiphertext;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256, Sha512};
+use sha2::Sha512;
 use uuid::Uuid;
 use x25519_dalek::{EphemeralSecret as X25519EphemeralSecret, PublicKey as X25519PublicKey};
 use zeroize::Zeroizing;
@@ -18,13 +18,15 @@ use crate::cascade::{
 use crate::device::{DeviceIdentity, DevicePublicIdentity};
 use crate::error::VaultError;
 use crate::files::{EncryptedFileChunk, sha256_hex};
-use crate::vault::VaultBlob;
+use crate::vault::{MAX_KEY_SLOTS, VAULT_CRYPTO_SUITE, VAULT_FORMAT_VERSION, VaultBlob};
 
 pub const TRANSFER_VERSION: u8 = 1;
 pub const TRANSFER_CRYPTO_SUITE: &str =
     "TRANSFER-V1-MLKEM1024-X25519-ED25519-HKDFSHA512-AES256GCMSIV-XCHACHA20POLY1305";
 pub const PORTABLE_MAGIC: &str = "CVAULT01";
 pub const PORTABLE_VERSION: u8 = 1;
+pub const MAX_PORTABLE_BUNDLE_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_PORTABLE_INLINE_CHUNKS: usize = 256;
 
 const ML_KEM_1024_CT_LEN: usize = 1568;
 const X25519_PUB_LEN: usize = 32;
@@ -70,25 +72,26 @@ pub struct TransferEnvelope {
 }
 
 impl TransferEnvelope {
-    /// Canonical hash binding envelope identity, keys, and ciphertext digest for `DeliveryAck`.
+    /// Canonical length-prefixed hash binding envelope identity, keys, and ciphertext digest for `DeliveryAck`.
     pub fn envelope_sha256(&self) -> String {
-        let mut hasher = Sha256::new();
-        hasher.update(b"crypt-app:envelope-digest:v1");
-        hasher.update([self.version]);
-        hasher.update(self.transfer_id.as_bytes());
-        hasher.update(self.user_id.as_bytes());
-        hasher.update(self.sender_device_id.as_bytes());
-        hasher.update(self.recipient_device_id.as_bytes());
-        hasher.update(self.mode.as_tag().as_bytes());
-        hasher.update(self.ciphertext_sha256.as_bytes());
-        hasher.update(self.sender_signature_b64.as_bytes());
-        let digest = hasher.finalize();
-        let mut hex = String::with_capacity(64);
-        for b in digest {
-            use std::fmt::Write;
-            let _ = write!(&mut hex, "{b:02x}");
-        }
-        hex
+        let mut msg = AadBuilder::new();
+        let _ = msg.push_str("crypt-app:envelope-digest:v1");
+        msg.push_u8(self.version);
+        let _ = msg.push_str(&self.suite);
+        let _ = msg.push_str(&self.transfer_id);
+        let _ = msg.push_str(&self.user_id);
+        let _ = msg.push_str(&self.sender_device_id);
+        let _ = msg.push_str(&self.recipient_device_id);
+        let _ = msg.push_str(self.mode.as_tag());
+        msg.push_u64(self.created_at as u64);
+        msg.push_u64(self.expires_at as u64);
+        let _ = msg.push_str(&self.kem_ciphertext_b64);
+        let _ = msg.push_str(&self.ephemeral_pub_b64);
+        let _ = msg.push_str(&self.nonce_inner_b64);
+        let _ = msg.push_str(&self.nonce_outer_b64);
+        let _ = msg.push_str(&self.ciphertext_sha256);
+        let _ = msg.push_str(&self.sender_signature_b64);
+        sha256_hex(&msg.finish())
     }
 }
 
@@ -149,11 +152,26 @@ impl PortableVaultBundle {
     }
 
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, VaultError> {
+        if bytes.is_empty() || bytes.len() > MAX_PORTABLE_BUNDLE_BYTES {
+            return Err(VaultError::InvalidInput(
+                ".cvault bundle exceeds maximum allowed size".to_string(),
+            ));
+        }
         let bundle: Self = serde_json::from_slice(bytes)
             .map_err(|_| VaultError::InvalidInput("Malformed .cvault bundle".to_string()))?;
         if bundle.magic != PORTABLE_MAGIC || bundle.version != PORTABLE_VERSION {
             return Err(VaultError::InvalidInput(
                 "Unsupported .cvault bundle magic or version".to_string(),
+            ));
+        }
+        if bundle.vault.version != VAULT_FORMAT_VERSION
+            || bundle.vault.suite != VAULT_CRYPTO_SUITE
+            || bundle.vault.key_slots.is_empty()
+            || bundle.vault.key_slots.len() > MAX_KEY_SLOTS
+            || bundle.inline_chunks.len() > MAX_PORTABLE_INLINE_CHUNKS
+        {
+            return Err(VaultError::InvalidInput(
+                "Invalid .cvault bundle vault header or chunk count".to_string(),
             ));
         }
         Ok(bundle)

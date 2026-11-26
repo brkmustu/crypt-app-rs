@@ -25,7 +25,7 @@ export function parse_portable_bundle(bytes: Uint8Array | number[]): string;
 
 export function restore_device_public_identity(secret_json: string): string;
 
-export function revoke_vault_recovery_keys(vault_json: string): string;
+export function revoke_vault_recovery_keys(vault_json: string, dek_b64: string): string;
 
 export function rotate_vault_password(vault_json: string, dek_b64: string, new_password: string, kdf_profile: string): string;
 
@@ -55,7 +55,7 @@ export interface InitOutput {
     readonly open_device_transfer: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => void;
     readonly parse_portable_bundle: (a: number, b: number, c: number) => void;
     readonly restore_device_public_identity: (a: number, b: number, c: number) => void;
-    readonly revoke_vault_recovery_keys: (a: number, b: number, c: number) => void;
+    readonly revoke_vault_recovery_keys: (a: number, b: number, c: number, d: number, e: number) => void;
     readonly rotate_vault_password: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => void;
     readonly seal_device_transfer: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number, m: number, n: number) => void;
     readonly seal_vault_update: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => void;

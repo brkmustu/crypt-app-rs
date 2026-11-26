@@ -13,7 +13,7 @@ export const issue_device_trust_cert: (a: number, b: number, c: number, d: numbe
 export const open_device_transfer: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => void;
 export const parse_portable_bundle: (a: number, b: number, c: number) => void;
 export const restore_device_public_identity: (a: number, b: number, c: number) => void;
-export const revoke_vault_recovery_keys: (a: number, b: number, c: number) => void;
+export const revoke_vault_recovery_keys: (a: number, b: number, c: number, d: number, e: number) => void;
 export const rotate_vault_password: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => void;
 export const seal_device_transfer: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number, m: number, n: number) => void;
 export const seal_vault_update: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => void;

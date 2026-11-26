@@ -30,6 +30,8 @@ use zeroize::Zeroizing;
 const MAX_PASSWORD_BYTES: usize = 1024;
 const DEFAULT_ARGON2_MAX_CONCURRENCY: usize = 4;
 const CHALLENGE_TTL_SECS: i64 = 120;
+const MAX_DEVICES_PER_USER: i64 = 32;
+const MAX_TRUST_CERT_TTL_SECS: i64 = 365 * 86_400;
 
 #[derive(Debug, Deserialize, Serialize)]
 struct AuthUsersFile {
@@ -194,26 +196,9 @@ async fn login(
     req: web::Json<LoginRequest>,
     state: web::Data<AppState>,
 ) -> HttpResponse {
-    let username = req.username.trim().to_string();
-    let password = Zeroizing::new(req.password.clone());
-    let device_id = match req.device_id.as_deref().map(str::trim) {
-        Some("") => {
-            return error_json(
-                actix_web::http::StatusCode::UNAUTHORIZED,
-                "INVALID_CREDENTIALS",
-                "Invalid credentials",
-            );
-        }
-        Some(id) if id.len() > 128 => {
-            return error_json(
-                actix_web::http::StatusCode::UNAUTHORIZED,
-                "INVALID_CREDENTIALS",
-                "Invalid credentials",
-            );
-        }
-        Some(id) => Some(id.to_string()),
-        None => None,
-    };
+    let mut payload = req.into_inner();
+    let username = payload.username.trim().to_string();
+    let password = Zeroizing::new(std::mem::take(&mut payload.password));
 
     if username.is_empty()
         || password.is_empty()
@@ -273,7 +258,7 @@ async fn login(
 
     let password_ok = matches!(verify_result, Ok(true)) && user_found;
     if !password_ok {
-        warn!(username = %username, "Failed login attempt");
+        warn!(username = ?username, "Failed login attempt");
         return error_json(
             actix_web::http::StatusCode::UNAUTHORIZED,
             "INVALID_CREDENTIALS",
@@ -281,39 +266,9 @@ async fn login(
         );
     }
 
-    if let Some(dev_id) = &device_id {
-        let Some(db) = &state.db else {
-            return error_json(
-                actix_web::http::StatusCode::UNAUTHORIZED,
-                "INVALID_CREDENTIALS",
-                "Invalid credentials",
-            );
-        };
-        match db.is_device_trusted(&username, dev_id).await {
-            Ok(true) => {}
-            Ok(false) => {
-                warn!(username = %username, device_id = %dev_id, "Rejected login for untrusted device");
-                return error_json(
-                    actix_web::http::StatusCode::UNAUTHORIZED,
-                    "INVALID_CREDENTIALS",
-                    "Invalid credentials",
-                );
-            }
-            Err(err) => {
-                error!("ScramDB device check failed: {err}");
-                return error_json(
-                    actix_web::http::StatusCode::SERVICE_UNAVAILABLE,
-                    "DB_UNAVAILABLE",
-                    "Device store unavailable",
-                );
-            }
-        }
-    }
-
-    let Ok((token, claims)) = state
-        .issuer
-        .issue_for_device(&username, device_id.as_deref())
-    else {
+    // Security invariant: password-only login ALWAYS mints a deviceless JWT (`device_id: None`).
+    // Device-bound JWTs require Ed25519 Proof-of-Possession via `/device-auth/verify`.
+    let Ok((token, claims)) = state.issuer.issue(&username) else {
         error!("Failed to sign JWT");
         return error_json(
             actix_web::http::StatusCode::INTERNAL_SERVER_ERROR,
@@ -323,27 +278,30 @@ async fn login(
     };
 
     let cookie = build_session_cookie(token.as_str(), state.cookie_secure, state.issuer.ttl_secs());
-    let access_token = if req.include_token == Some(true) {
+    let access_token = if payload.include_token == Some(true) {
         Some(token.to_string())
     } else {
         None
     };
 
     info!(
-        username = %username,
+        username = ?username,
         session_id = %claims.jti,
-        device_id = ?device_id,
-        "User authenticated"
+        "User authenticated (password session)"
     );
 
-    HttpResponse::Ok().cookie(cookie).json(LoginResponse {
-        username,
-        expires_at: claims.exp,
-        active_key_id: state.key_meta.active_key_id.clone(),
-        suite: state.key_meta.suite.clone(),
-        device_id,
-        access_token,
-    })
+    HttpResponse::Ok()
+        .insert_header(("Cache-Control", "no-store"))
+        .insert_header(("Pragma", "no-cache"))
+        .cookie(cookie)
+        .json(LoginResponse {
+            username,
+            expires_at: claims.exp,
+            active_key_id: state.key_meta.active_key_id.clone(),
+            suite: state.key_meta.suite.clone(),
+            device_id: None,
+            access_token,
+        })
 }
 
 #[post("/logout")]
@@ -377,9 +335,13 @@ async fn logout(user: AuthenticatedUser, state: web::Data<AppState>) -> HttpResp
     let cookie = build_session_cookie("", state.cookie_secure, 0);
     info!(username = %user.user_id, session_id = %user.session_id, "User logged out");
 
-    HttpResponse::Ok().cookie(cookie).json(serde_json::json!({
-        "status": "logged_out"
-    }))
+    HttpResponse::Ok()
+        .insert_header(("Cache-Control", "no-store"))
+        .insert_header(("Pragma", "no-cache"))
+        .cookie(cookie)
+        .json(serde_json::json!({
+            "status": "logged_out"
+        }))
 }
 
 #[get("/me")]
@@ -388,14 +350,17 @@ async fn me(user: AuthenticatedUser, state: web::Data<AppState>) -> HttpResponse
         return *resp;
     }
 
-    HttpResponse::Ok().json(serde_json::json!({
-        "username": user.user_id,
-        "session_id": user.session_id,
-        "device_id": user.device_id,
-        "active_key_id": state.key_meta.active_key_id,
-        "available_key_ids": state.key_meta.available_key_ids,
-        "suite": state.key_meta.suite,
-    }))
+    HttpResponse::Ok()
+        .insert_header(("Cache-Control", "no-store"))
+        .insert_header(("Pragma", "no-cache"))
+        .json(serde_json::json!({
+            "username": user.user_id,
+            "session_id": user.session_id,
+            "device_id": user.device_id,
+            "active_key_id": state.key_meta.active_key_id,
+            "available_key_ids": state.key_meta.available_key_ids,
+            "suite": state.key_meta.suite,
+        }))
 }
 
 #[post("/devices/register")]
@@ -445,10 +410,10 @@ async fn register_device(
         );
     };
 
-    let trusted_count = match db.count_trusted_devices(&user.user_id).await {
+    let device_count = match db.count_all_devices(&user.user_id).await {
         Ok(cnt) => cnt,
         Err(err) => {
-            error!("ScramDB count_trusted_devices failed: {err}");
+            error!("ScramDB count_all_devices failed: {err}");
             return error_json(
                 actix_web::http::StatusCode::SERVICE_UNAVAILABLE,
                 "DB_UNAVAILABLE",
@@ -456,9 +421,35 @@ async fn register_device(
             );
         }
     };
+    if device_count >= MAX_DEVICES_PER_USER {
+        return error_json(
+            actix_web::http::StatusCode::TOO_MANY_REQUESTS,
+            "DEVICE_LIMIT_EXCEEDED",
+            "Maximum registered devices per user reached",
+        );
+    }
 
     let now = chrono::Utc::now().timestamp();
-    let (status, trust_cert_json, approved_at) = if trusted_count == 0 {
+    let allow_tofu = if device_count == 0 {
+        match db
+            .claim_tofu_bootstrap(&user.user_id, &req.public_identity.device_id, now)
+            .await
+        {
+            Ok(claimed) => claimed,
+            Err(err) => {
+                error!("ScramDB claim_tofu_bootstrap failed: {err}");
+                return error_json(
+                    actix_web::http::StatusCode::SERVICE_UNAVAILABLE,
+                    "DB_UNAVAILABLE",
+                    "Database unavailable",
+                );
+            }
+        }
+    } else {
+        false
+    };
+
+    let (status, trust_cert_json, approved_at) = if allow_tofu {
         let Some(cert) = &req.self_trust_cert else {
             return error_json(
                 actix_web::http::StatusCode::BAD_REQUEST,
@@ -468,6 +459,7 @@ async fn register_device(
         };
         if cert.issuer_device_id != req.public_identity.device_id
             || cert.subject != req.public_identity
+            || cert.expires_at.saturating_sub(cert.issued_at) > MAX_TRUST_CERT_TTL_SECS
             || verify_trust_cert(cert, &req.public_identity, &user.user_id, now).is_err()
         {
             return error_json(
@@ -713,7 +705,9 @@ async fn approve_device(
     }
 
     let now = chrono::Utc::now().timestamp();
-    if verify_trust_cert(&req.trust_cert, &caller_pub, &user.user_id, now).is_err() {
+    if req.trust_cert.expires_at.saturating_sub(req.trust_cert.issued_at) > MAX_TRUST_CERT_TTL_SECS
+        || verify_trust_cert(&req.trust_cert, &caller_pub, &user.user_id, now).is_err()
+    {
         return error_json(
             actix_web::http::StatusCode::BAD_REQUEST,
             "INVALID_TRUST_CERT",
@@ -771,6 +765,13 @@ async fn revoke_device_endpoint(
     if let Err(resp) = ensure_active_session(&user, &state).await {
         return *resp;
     }
+    let Some(caller_device_id) = user.device_id.as_deref() else {
+        return error_json(
+            actix_web::http::StatusCode::FORBIDDEN,
+            "DEVICE_TOKEN_REQUIRED",
+            "Revoking a device requires an active trusted-device PoP session",
+        );
+    };
     let Some(db) = &state.db else {
         return error_json(
             actix_web::http::StatusCode::SERVICE_UNAVAILABLE,
@@ -778,6 +779,24 @@ async fn revoke_device_endpoint(
             "Device registry requires ScramDB configuration",
         );
     };
+    match db.is_device_trusted(&user.user_id, caller_device_id).await {
+        Ok(true) => {}
+        Ok(false) => {
+            return error_json(
+                actix_web::http::StatusCode::UNAUTHORIZED,
+                "DEVICE_UNTRUSTED",
+                "Caller device is not trusted",
+            );
+        }
+        Err(err) => {
+            error!("ScramDB is_device_trusted failed on revoke: {err}");
+            return error_json(
+                actix_web::http::StatusCode::SERVICE_UNAVAILABLE,
+                "DB_UNAVAILABLE",
+                "Database unavailable",
+            );
+        }
+    }
 
     let target_device_id = path.into_inner();
     let now = chrono::Utc::now().timestamp();
@@ -916,6 +935,10 @@ async fn device_auth_verify(
         || device_id.is_empty()
         || challenge_id.is_empty()
         || signature_b64.is_empty()
+        || username.len() > 128
+        || device_id.len() > 128
+        || challenge_id.len() > 128
+        || signature_b64.len() > 256
     {
         return error_json(
             actix_web::http::StatusCode::UNAUTHORIZED,
@@ -985,7 +1008,7 @@ async fn device_auth_verify(
     )
     .is_err()
     {
-        warn!(username = %username, device_id = %device_id, "Failed device Ed25519 PoP signature");
+        warn!(username = ?username, device_id = ?device_id, "Failed device Ed25519 PoP signature");
         return error_json(
             actix_web::http::StatusCode::UNAUTHORIZED,
             "INVALID_CREDENTIALS",
@@ -1003,16 +1026,20 @@ async fn device_auth_verify(
     };
 
     let cookie = build_session_cookie(token.as_str(), state.cookie_secure, state.issuer.ttl_secs());
-    info!(username = %username, device_id = %device_id, session_id = %claims.jti, "Device authenticated via Ed25519 PoP");
+    info!(username = ?username, device_id = ?device_id, session_id = %claims.jti, "Device authenticated via Ed25519 PoP");
 
-    HttpResponse::Ok().cookie(cookie).json(LoginResponse {
-        username,
-        expires_at: claims.exp,
-        active_key_id: state.key_meta.active_key_id.clone(),
-        suite: state.key_meta.suite.clone(),
-        device_id: Some(device_id),
-        access_token: Some(token.to_string()),
-    })
+    HttpResponse::Ok()
+        .insert_header(("Cache-Control", "no-store"))
+        .insert_header(("Pragma", "no-cache"))
+        .cookie(cookie)
+        .json(LoginResponse {
+            username,
+            expires_at: claims.exp,
+            active_key_id: state.key_meta.active_key_id.clone(),
+            suite: state.key_meta.suite.clone(),
+            device_id: Some(device_id),
+            access_token: Some(token.to_string()),
+        })
 }
 
 #[get("/health")]
@@ -1180,10 +1207,7 @@ async fn main() -> std::io::Result<()> {
         error!("Fail-closed JWT verifier config error: {e}");
         std::process::exit(1);
     });
-    let revocations = RevocationStore::from_env_optional().unwrap_or_else(|e| {
-        error!("Fail-closed JWT revocation store config error: {e}");
-        std::process::exit(1);
-    });
+    let revocations = verifier.revocations();
     let db = DbStore::from_env_optional().await.unwrap_or_else(|e| {
         error!("Fail-closed ScramDB config error: {e}");
         std::process::exit(1);

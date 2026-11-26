@@ -59,7 +59,9 @@
       if (tauriMode) {
         setServerUrlOverride(serverUrl);
       }
-      await login(username.trim(), password);
+      const pw = password;
+      password = '';
+      await login(username.trim(), pw);
       pushToast('success', 'Giriş Başarılı', 'Güvenli oturum başlatıldı.');
       await goto('/');
     } catch (err) {

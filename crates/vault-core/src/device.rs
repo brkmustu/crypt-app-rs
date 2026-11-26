@@ -254,11 +254,15 @@ impl DevicePublicIdentity {
     /// Verify that all public keys decode with exact sizes and hash to `self.device_id`.
     pub fn verify_self_consistency(&self) -> Result<(), VaultError> {
         let (ed_bytes, ek_bytes, x_bytes) = self.decode_raw_keys()?;
+        if x_bytes.iter().all(|&b| b == 0) {
+            return Err(VaultError::TrustCertInvalid);
+        }
         let expected_id = derive_device_id(&ed_bytes, &ek_bytes, &x_bytes);
         if expected_id != self.device_id {
             return Err(VaultError::TrustCertInvalid);
         }
         let _ = VerifyingKey::from_bytes(&ed_bytes).map_err(|_| VaultError::TrustCertInvalid)?;
+        let _ = EncapsulationKey::new(&ek_bytes.into()).map_err(|_| VaultError::TrustCertInvalid)?;
         Ok(())
     }
 

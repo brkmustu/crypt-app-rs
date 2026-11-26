@@ -9,28 +9,36 @@ pub mod core_ops {
         encrypt_file_chunks, open_transfer, seal_transfer, sign_delivery_ack,
         sign_device_auth_challenge,
     };
-    use zeroize::Zeroizing;
+    use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
-    #[derive(Serialize)]
+    #[derive(Serialize, Zeroize, ZeroizeOnDrop)]
     pub struct CreatedVaultDto {
+        #[zeroize(skip)]
         pub vault: VaultBlob,
         pub recovery_key: Option<String>,
+        #[zeroize(skip)]
         pub recovery_hint: Option<String>,
     }
 
-    #[derive(Serialize)]
+    #[derive(Serialize, Zeroize, ZeroizeOnDrop)]
     pub struct UnlockedVaultDto {
+        #[zeroize(skip)]
         pub vault_id: String,
+        #[zeroize(skip)]
         pub parent_vault_id: Option<String>,
+        #[zeroize(skip)]
         pub revision: u64,
         pub dek_b64: String,
+        #[zeroize(skip)]
         pub payload: VaultPayload,
     }
 
-    #[derive(Serialize)]
+    #[derive(Serialize, Zeroize, ZeroizeOnDrop)]
     pub struct AddedRecoveryDto {
+        #[zeroize(skip)]
         pub vault: VaultBlob,
         pub recovery_key: String,
+        #[zeroize(skip)]
         pub recovery_hint: String,
     }
 
@@ -40,9 +48,10 @@ pub mod core_ops {
         pub chunks: Vec<EncryptedFileChunk>,
     }
 
-    #[derive(Serialize)]
+    #[derive(Serialize, Zeroize, ZeroizeOnDrop)]
     pub struct GeneratedDeviceDto {
         pub secret_json: String,
+        #[zeroize(skip)]
         pub public_identity: DevicePublicIdentity,
     }
 
@@ -132,6 +141,9 @@ pub mod core_ops {
         kdf_profile: &str,
         with_recovery_key: bool,
     ) -> Result<String, String> {
+        if parent_depth == 0 {
+            return Err("parent_depth must be >= 1".to_string());
+        }
         let next_depth = parent_depth
             .checked_add(1)
             .ok_or_else(|| "Depth overflow".to_string())?;
@@ -254,10 +266,11 @@ pub mod core_ops {
         .map_err(|e| format!("Serialize error: {e}"))
     }
 
-    pub fn revoke_vault_recovery_keys(vault_json: &str) -> Result<String, String> {
+    pub fn revoke_vault_recovery_keys(vault_json: &str, dek_b64: &str) -> Result<String, String> {
         let mut vault: VaultBlob =
             serde_json::from_str(vault_json).map_err(|e| format!("Invalid vault JSON: {e}"))?;
-        vault.revoke_recovery_keys().map_err(|e| e.to_string())?;
+        let dek = decode_dek(dek_b64)?;
+        vault.revoke_recovery_keys(&dek).map_err(|e| e.to_string())?;
         serde_json::to_string(&vault).map_err(|e| format!("Serialize error: {e}"))
     }
 
@@ -504,8 +517,8 @@ pub fn add_vault_recovery_key(vault_json: &str, dek_b64: &str) -> Result<String,
 }
 
 #[wasm_bindgen]
-pub fn revoke_vault_recovery_keys(vault_json: &str) -> Result<String, JsValue> {
-    core_ops::revoke_vault_recovery_keys(vault_json).map_err(to_js_err)
+pub fn revoke_vault_recovery_keys(vault_json: &str, dek_b64: &str) -> Result<String, JsValue> {
+    core_ops::revoke_vault_recovery_keys(vault_json, dek_b64).map_err(to_js_err)
 }
 
 #[wasm_bindgen]
@@ -568,7 +581,11 @@ pub fn sign_auth_challenge(
     nonce_b64: &str,
     expires_at: f64,
 ) -> Result<String, JsValue> {
-    if !expires_at.is_finite() || expires_at < 0.0 || expires_at > i64::MAX as f64 {
+    if !expires_at.is_finite()
+        || expires_at < 0.0
+        || expires_at > 9_007_199_254_740_991.0
+        || expires_at.fract() != 0.0
+    {
         return Err(to_js_err("Invalid expires_at timestamp".to_string()));
     }
     core_ops::sign_auth_challenge(

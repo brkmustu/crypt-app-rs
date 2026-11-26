@@ -644,6 +644,78 @@ async fn live_vault_relay_hybrid_sync_and_transfer_e2e() {
     .await;
     assert_eq!(revoke_b.status, 200);
 
+    // Concurrent optimistic lock race regression: create sibling vault & fire two rev=2 updates together
+    let (conc_v1, _) = VaultBlob::create_root(make_payload("RaceRoot", vec![]), "race-pw", kdf, false).unwrap();
+    assert_eq!(
+        http_call(
+            &relay_addr,
+            "PUT",
+            &format!("/vaults/{}", conc_v1.vault_id),
+            &[("Authorization", &auth_a)],
+            Some(&json!({ "expected_revision": null, "vault": conc_v1 }).to_string()),
+        )
+        .await
+        .status,
+        200
+    );
+    let u_conc = conc_v1.unlock_with_password("race-pw", None).unwrap();
+    let conc_v2_a = conc_v1.seal_update(&u_conc).unwrap();
+    let conc_v2_b = conc_v1.seal_update(&u_conc).unwrap();
+    let conc_path = format!("/vaults/{}", conc_v1.vault_id);
+    let conc_hdrs = [("Authorization", auth_a.as_str())];
+    let conc_body_a = json!({ "expected_revision": 1, "vault": conc_v2_a }).to_string();
+    let conc_body_b = json!({ "expected_revision": 1, "vault": conc_v2_b }).to_string();
+    let (r_conc_1, r_conc_2) = tokio::join!(
+        http_call(
+            &relay_addr,
+            "PUT",
+            &conc_path,
+            &conc_hdrs,
+            Some(&conc_body_a),
+        ),
+        http_call(
+            &relay_addr,
+            "PUT",
+            &conc_path,
+            &conc_hdrs,
+            Some(&conc_body_b),
+        )
+    );
+    let mut statuses = [r_conc_1.status, r_conc_2.status];
+    statuses.sort_unstable();
+    assert_eq!(statuses, [200, 409], "concurrent upsert must allow 1 winner (200) and reject 1 loser (409)");
+
+    // Post-upgrade WS revocation regression: Device B's already-open ws_b must NOT receive RaceRoot update (closes instead)
+    let ws_after_revoke = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let hdr = ws_b.read_exact_bytes(2).await;
+            let opcode = hdr[0] & 0x0F;
+            let masked = (hdr[1] & 0x80) != 0;
+            let mut len = (hdr[1] & 0x7F) as usize;
+            if len == 126 {
+                let ext = ws_b.read_exact_bytes(2).await;
+                len = u16::from_be_bytes([ext[0], ext[1]]) as usize;
+            } else if len == 127 {
+                let ext = ws_b.read_exact_bytes(8).await;
+                len = u64::from_be_bytes(ext.try_into().unwrap()) as usize;
+            }
+            let mask = if masked { Some(ws_b.read_exact_bytes(4).await) } else { None };
+            let mut payload = ws_b.read_exact_bytes(len).await;
+            if let Some(m) = mask {
+                for (i, b) in payload.iter_mut().enumerate() { *b ^= m[i % 4]; }
+            }
+            if opcode == 0x8 {
+                break "closed";
+            }
+            if opcode == 0x1 {
+                panic!("Revoked Device B received unexpected WS text event: {}", String::from_utf8_lossy(&payload));
+            }
+        }
+    })
+    .await
+    .unwrap_or("closed");
+    assert_eq!(ws_after_revoke, "closed");
+
     assert_eq!(
         http_call(&relay_addr, "GET", "/vaults", &[("Authorization", &auth_b)], None)
             .await

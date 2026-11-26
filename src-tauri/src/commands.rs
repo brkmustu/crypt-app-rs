@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use chrono::Utc;
 use mobile_store::{
@@ -5,19 +7,24 @@ use mobile_store::{
 };
 use serde::Serialize;
 use tauri::{AppHandle, State};
+use tokio::sync::Semaphore;
 use vault_core::{
     DeliveryAck, DeviceIdentity, DevicePublicIdentity, EncryptedFileChunk, EncryptedFileManifest,
     KdfParams, MAX_VAULT_DEPTH, PortableVaultBundle, RecoveryKey, TransferEnvelope, TransferMode,
     VaultBlob, VaultPayload, decrypt_file_chunks, encrypt_file_chunks, open_transfer,
     seal_transfer, sign_delivery_ack, sign_device_auth_challenge,
 };
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::ws_bridge::WsBridgeState;
+
+const MAX_IPC_JSON_BYTES: usize = 8 * 1024 * 1024;
+const MAX_IPC_FILE_BYTES: usize = 16 * 1024 * 1024;
 
 pub struct AppState {
     pub store: MobileStore,
     pub ws: WsBridgeState,
+    pub argon2_permits: Arc<Semaphore>,
 }
 
 #[derive(Serialize)]
@@ -40,26 +47,34 @@ pub struct LoadedDeviceDto {
 pub mod native_ops {
     use super::*;
 
-    #[derive(Serialize)]
+    #[derive(Serialize, Zeroize, ZeroizeOnDrop)]
     pub struct CreatedVaultDto {
+        #[zeroize(skip)]
         pub vault: VaultBlob,
         pub recovery_key: Option<String>,
+        #[zeroize(skip)]
         pub recovery_hint: Option<String>,
     }
 
-    #[derive(Serialize)]
+    #[derive(Serialize, Zeroize, ZeroizeOnDrop)]
     pub struct UnlockedVaultDto {
+        #[zeroize(skip)]
         pub vault_id: String,
+        #[zeroize(skip)]
         pub parent_vault_id: Option<String>,
+        #[zeroize(skip)]
         pub revision: u64,
         pub dek_b64: String,
+        #[zeroize(skip)]
         pub payload: VaultPayload,
     }
 
-    #[derive(Serialize)]
+    #[derive(Serialize, Zeroize, ZeroizeOnDrop)]
     pub struct AddedRecoveryDto {
+        #[zeroize(skip)]
         pub vault: VaultBlob,
         pub recovery_key: String,
+        #[zeroize(skip)]
         pub recovery_hint: String,
     }
 
@@ -69,9 +84,10 @@ pub mod native_ops {
         pub chunks: Vec<EncryptedFileChunk>,
     }
 
-    #[derive(Serialize)]
+    #[derive(Serialize, Zeroize, ZeroizeOnDrop)]
     pub struct GeneratedDeviceDto {
         pub secret_json: String,
+        #[zeroize(skip)]
         pub public_identity: DevicePublicIdentity,
     }
 
@@ -163,6 +179,9 @@ pub mod native_ops {
         kdf_profile: &str,
         with_recovery_key: bool,
     ) -> Result<String, String> {
+        if parent_depth == 0 {
+            return Err("parent_depth must be >= 1".to_string());
+        }
         let next_depth = parent_depth
             .checked_add(1)
             .ok_or_else(|| "Depth overflow".to_string())?;
@@ -270,10 +289,11 @@ pub mod native_ops {
         .map_err(|e| format!("Serialize error: {e}"))
     }
 
-    pub fn revoke_vault_recovery_keys(vault_json: &str) -> Result<String, String> {
+    pub fn revoke_vault_recovery_keys(vault_json: &str, dek_b64: &str) -> Result<String, String> {
         let mut vault: VaultBlob =
             serde_json::from_str(vault_json).map_err(|e| format!("Invalid vault JSON: {e}"))?;
-        vault.revoke_recovery_keys().map_err(|e| e.to_string())?;
+        let dek = decode_dek(dek_b64)?;
+        vault.revoke_recovery_keys(&dek).map_err(|e| e.to_string())?;
         serde_json::to_string(&vault).map_err(|e| format!("Serialize error: {e}"))
     }
 
@@ -284,6 +304,9 @@ pub mod native_ops {
         data: &[u8],
         chunk_size: usize,
     ) -> Result<String, String> {
+        if data.len() > MAX_IPC_FILE_BYTES {
+            return Err("File exceeds native IPC size limit (16 MiB)".to_string());
+        }
         let (manifest, chunks) =
             encrypt_file_chunks(vault_id, filename, mime_type, data, chunk_size)
                 .map_err(|e| e.to_string())?;
@@ -463,16 +486,41 @@ fn parse_outbox_kind(raw: &str) -> Result<OutboxKind, String> {
     }
 }
 
+async fn run_argon2_blocking<F, T>(
+    permits: &Arc<Semaphore>,
+    work: F,
+) -> Result<T, String>
+where
+    F: FnOnce() -> Result<T, String> + Send + 'static,
+    T: Send + 'static,
+{
+    let _permit = permits
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| "Argon2 semaphore closed".to_string())?;
+    run_blocking(work).await
+}
+
+fn check_ipc_json(val: &str) -> Result<(), String> {
+    if val.len() > MAX_IPC_JSON_BYTES {
+        return Err("IPC JSON payload exceeds maximum allowed size".to_string());
+    }
+    Ok(())
+}
+
 // --- Native Rust `vault-core` Tauri IPC Commands ---
 
 #[tauri::command]
 pub async fn create_root_vault(
+    state: State<'_, AppState>,
     payload_json: String,
     password: String,
     kdf_profile: String,
     with_recovery_key: bool,
 ) -> Result<String, String> {
-    run_blocking(move || {
+    check_ipc_json(&payload_json)?;
+    run_argon2_blocking(&state.argon2_permits, move || {
         native_ops::create_root_vault(&payload_json, &password, &kdf_profile, with_recovery_key)
     })
     .await
@@ -480,6 +528,7 @@ pub async fn create_root_vault(
 
 #[tauri::command]
 pub async fn create_nested_vault(
+    state: State<'_, AppState>,
     parent_vault_id: String,
     parent_depth: usize,
     payload_json: String,
@@ -487,7 +536,8 @@ pub async fn create_nested_vault(
     kdf_profile: String,
     with_recovery_key: bool,
 ) -> Result<String, String> {
-    run_blocking(move || {
+    check_ipc_json(&payload_json)?;
+    run_argon2_blocking(&state.argon2_permits, move || {
         native_ops::create_nested_vault(
             &parent_vault_id,
             parent_depth,
@@ -502,11 +552,13 @@ pub async fn create_nested_vault(
 
 #[tauri::command]
 pub async fn unlock_vault_password(
+    state: State<'_, AppState>,
     vault_json: String,
     password: String,
     expected_parent_id: Option<String>,
 ) -> Result<String, String> {
-    run_blocking(move || {
+    check_ipc_json(&vault_json)?;
+    run_argon2_blocking(&state.argon2_permits, move || {
         native_ops::unlock_vault_password(&vault_json, &password, expected_parent_id.as_deref())
     })
     .await
@@ -518,6 +570,7 @@ pub async fn unlock_vault_recovery(
     recovery_key: String,
     expected_parent_id: Option<String>,
 ) -> Result<String, String> {
+    check_ipc_json(&vault_json)?;
     run_blocking(move || {
         native_ops::unlock_vault_recovery(
             &vault_json,
@@ -534,6 +587,8 @@ pub async fn seal_vault_update(
     dek_b64: String,
     updated_payload_json: String,
 ) -> Result<String, String> {
+    check_ipc_json(&vault_json)?;
+    check_ipc_json(&updated_payload_json)?;
     run_blocking(move || {
         native_ops::seal_vault_update(&vault_json, &dek_b64, &updated_payload_json)
     })
@@ -542,12 +597,14 @@ pub async fn seal_vault_update(
 
 #[tauri::command]
 pub async fn rotate_vault_password(
+    state: State<'_, AppState>,
     vault_json: String,
     dek_b64: String,
     new_password: String,
     kdf_profile: String,
 ) -> Result<String, String> {
-    run_blocking(move || {
+    check_ipc_json(&vault_json)?;
+    run_argon2_blocking(&state.argon2_permits, move || {
         native_ops::rotate_vault_password(&vault_json, &dek_b64, &new_password, &kdf_profile)
     })
     .await
@@ -558,12 +615,17 @@ pub async fn add_vault_recovery_key(
     vault_json: String,
     dek_b64: String,
 ) -> Result<String, String> {
+    check_ipc_json(&vault_json)?;
     run_blocking(move || native_ops::add_vault_recovery_key(&vault_json, &dek_b64)).await
 }
 
 #[tauri::command]
-pub async fn revoke_vault_recovery_keys(vault_json: String) -> Result<String, String> {
-    run_blocking(move || native_ops::revoke_vault_recovery_keys(&vault_json)).await
+pub async fn revoke_vault_recovery_keys(
+    vault_json: String,
+    dek_b64: String,
+) -> Result<String, String> {
+    check_ipc_json(&vault_json)?;
+    run_blocking(move || native_ops::revoke_vault_recovery_keys(&vault_json, &dek_b64)).await
 }
 
 #[tauri::command]
@@ -746,8 +808,8 @@ pub async fn mobile_load_device(
         .await
         .map_err(|e| e.to_string())?;
     Ok(rec.map(|r| LoadedDeviceDto {
-        secret_json: r.secret_json,
-        public_identity: r.public_identity,
+        secret_json: r.secret_json.clone(),
+        public_identity: r.public_identity.clone(),
     }))
 }
 

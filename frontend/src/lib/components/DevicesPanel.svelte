@@ -1,6 +1,6 @@
 <script>
   import { onMount } from 'svelte';
-  import { toString as qrToString } from 'qrcode';
+  import { toDataURL as qrToDataUrl } from 'qrcode';
   import {
     approveDevice,
     registerDevice,
@@ -39,12 +39,12 @@
   let actingId = $state('');
   let confirmingSasId = $state('');
   let localSas = $state('');
-  let qrSvg = $state('');
+  let qrDataUrl = $state('');
 
   $effect(() => {
     if (!localDevice || !username) {
       localSas = '';
-      qrSvg = '';
+      qrDataUrl = '';
       return;
     }
     let cancelled = false;
@@ -57,20 +57,19 @@
           sas_code: sas,
           public_identity: localDevice.publicIdentity
         });
-        const svg = await qrToString(payload, {
-          type: 'svg',
+        const dataUrl = await qrToDataUrl(payload, {
           width: 180,
           margin: 1,
           color: { dark: '#0f172a', light: '#ffffff' }
         });
         if (!cancelled) {
           localSas = sas;
-          qrSvg = svg;
+          qrDataUrl = dataUrl;
         }
       } catch {
         if (!cancelled) {
           localSas = '';
-          qrSvg = '';
+          qrDataUrl = '';
         }
       }
     })();
@@ -253,8 +252,8 @@
 
         {#if localSas}
           <div class="flex flex-col items-center rounded-xl border border-slate-800 bg-white p-4 text-slate-900">
-            {#if qrSvg}
-              <div class="overflow-hidden rounded-lg">{@html qrSvg}</div>
+            {#if qrDataUrl}
+              <img src={qrDataUrl} alt="Cihaz QR doğrulama kodu" class="h-[180px] w-[180px] rounded-lg" />
             {/if}
             <div class="mt-2 text-[10px] font-semibold tracking-wider text-slate-500 uppercase">
               QR & SAS Doğrulama Kodu

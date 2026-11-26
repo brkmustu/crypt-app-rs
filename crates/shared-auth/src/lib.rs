@@ -22,6 +22,7 @@ pub const DEFAULT_JWT_AUDIENCE: &str = "crypt-app-services";
 pub const DEFAULT_JWT_TTL_SECS: i64 = 3600;
 const MIN_JWT_TTL_SECS: i64 = 60;
 const MAX_JWT_TTL_SECS: i64 = 86_400;
+const JWT_LEEWAY_SECS: i64 = 5;
 
 #[derive(Debug, Error)]
 pub enum AuthError {
@@ -101,7 +102,7 @@ impl RevocationStore {
         }
 
         guard.retain(|_, &mut entry_exp| entry_exp >= now);
-        guard.insert(jti.to_string(), exp);
+        guard.insert(jti.to_string(), exp.saturating_add(JWT_LEEWAY_SECS));
 
         if let Some(path) = &self.backing_path {
             save_revocations_file(path, &guard)?;
@@ -117,8 +118,9 @@ impl RevocationStore {
         };
 
         if let Some(path) = &self.backing_path {
-            if let Ok(loaded) = load_revocations_file(path) {
-                *guard = loaded;
+            match load_revocations_file(path) {
+                Ok(loaded) => *guard = loaded,
+                Err(_) => return true, // Fail closed on revocation store read errors
             }
         }
 
@@ -352,7 +354,7 @@ impl JwtVerifier {
         validation.set_required_spec_claims(&["exp", "nbf", "iss", "aud", "sub"]);
         validation.validate_exp = true;
         validation.validate_nbf = true;
-        validation.leeway = 5;
+        validation.leeway = JWT_LEEWAY_SECS as u64;
 
         Ok(Self {
             decoding_key,
@@ -364,6 +366,10 @@ impl JwtVerifier {
     pub fn with_revocations(mut self, revocations: RevocationStore) -> Self {
         self.revocations = Some(revocations);
         self
+    }
+
+    pub fn revocations(&self) -> Option<RevocationStore> {
+        self.revocations.clone()
     }
 
     pub fn from_env() -> Result<Self, AuthError> {

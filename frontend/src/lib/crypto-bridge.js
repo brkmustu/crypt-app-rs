@@ -169,13 +169,14 @@ export const vaultCrypto = {
     return callJson('add_vault_recovery_key', [JSON.stringify(vaultBlob), dekB64]);
   },
 
-  revokeVaultRecoveryKeys(vaultBlob) {
+  revokeVaultRecoveryKeys(vaultBlob, dekB64) {
     if (isTauriRuntime()) {
       return tauriInvokeJson('revoke_vault_recovery_keys', {
-        vaultJson: JSON.stringify(vaultBlob)
+        vaultJson: JSON.stringify(vaultBlob),
+        dekB64
       });
     }
-    return callJson('revoke_vault_recovery_keys', [JSON.stringify(vaultBlob)]);
+    return callJson('revoke_vault_recovery_keys', [JSON.stringify(vaultBlob), dekB64]);
   },
 
   encryptFileChunked(vaultId, filename, mimeType, bytes, chunkSize = 256 * 1024) {
@@ -342,5 +343,16 @@ export const vaultCrypto = {
       });
     }
     return callJson('parse_portable_bundle', [arr], [arr.buffer]);
+  },
+
+  terminateWorker() {
+    if (worker) {
+      worker.terminate();
+      worker = null;
+      for (const [, entry] of pending) {
+        entry.reject(new Error('Kripto çalışanı kilitlenip sonlandırıldı'));
+      }
+      pending.clear();
+    }
   }
 };

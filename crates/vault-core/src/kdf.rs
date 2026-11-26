@@ -14,6 +14,7 @@ pub const PROD_MIN_T_COST: u32 = 2;
 pub const PROD_MAX_T_COST: u32 = 16;
 pub const PROD_MIN_P_COST: u32 = 1;
 pub const PROD_MAX_P_COST: u32 = 8;
+pub const PROD_MAX_WORK_PRODUCT: u64 = 524_288;
 
 /// Argon2id parameters stored per Password `KeySlot`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -67,6 +68,12 @@ impl KdfParams {
         if !(PROD_MIN_P_COST..=PROD_MAX_P_COST).contains(&self.p_cost) {
             return Err(VaultError::InvalidKdfParams(format!(
                 "p_cost must be in {PROD_MIN_P_COST}..={PROD_MAX_P_COST}"
+            )));
+        }
+        let work_product = u64::from(self.m_cost_kib).saturating_mul(u64::from(self.t_cost));
+        if work_product > PROD_MAX_WORK_PRODUCT {
+            return Err(VaultError::InvalidKdfParams(format!(
+                "m_cost_kib * t_cost must not exceed {PROD_MAX_WORK_PRODUCT}"
             )));
         }
         Ok(())
@@ -173,10 +180,20 @@ impl RecoveryKey {
 
     /// Parse a grouped or ungrouped hex recovery key (ignoring `-` and whitespace).
     pub fn from_display_string(input: &str) -> Result<Self, VaultError> {
-        let mut nibbles = Vec::with_capacity(64);
+        if input.len() > 256 {
+            return Err(VaultError::InvalidInput(
+                "Recovery key input exceeds maximum length".to_string(),
+            ));
+        }
+        let mut nibbles = Zeroizing::new(Vec::with_capacity(64));
         for b in input.bytes() {
             if b == b'-' || b.is_ascii_whitespace() {
                 continue;
+            }
+            if nibbles.len() >= 64 {
+                return Err(VaultError::InvalidInput(
+                    "Recovery key must contain exactly 64 hex digits".to_string(),
+                ));
             }
             let val = match b {
                 b'0'..=b'9' => b - b'0',
@@ -201,7 +218,6 @@ impl RecoveryKey {
         for (i, slot) in bytes.iter_mut().enumerate() {
             *slot = (nibbles[i * 2] << 4) | nibbles[i * 2 + 1];
         }
-        nibbles.zeroize();
 
         Ok(Self { bytes: *bytes })
     }

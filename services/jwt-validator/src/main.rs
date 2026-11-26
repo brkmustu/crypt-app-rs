@@ -11,7 +11,25 @@ struct ValidatorState {
 }
 
 #[get("/verify")]
-async fn verify(user: AuthenticatedUser, state: web::Data<ValidatorState>) -> HttpResponse {
+async fn verify(
+    req: actix_web::HttpRequest,
+    user: AuthenticatedUser,
+    state: web::Data<ValidatorState>,
+) -> HttpResponse {
+    let original_uri = req
+        .headers()
+        .get("X-Original-URI")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if (original_uri.starts_with("/api/vault/") || original_uri.starts_with("/ws/vault/"))
+        && user.device_id.is_none()
+    {
+        return HttpResponse::Forbidden().json(serde_json::json!({
+            "error": "Device-bound PoP token required for vault endpoints",
+            "code": "DEVICE_TOKEN_REQUIRED"
+        }));
+    }
+
     if let Some(db) = &state.db {
         let now = chrono::Utc::now().timestamp();
         match db.is_jti_revoked(&user.session_id, now).await {

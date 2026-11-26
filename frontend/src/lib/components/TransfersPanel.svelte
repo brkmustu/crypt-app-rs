@@ -6,6 +6,7 @@
     upsertVault
   } from '$lib/api.js';
   import { vaultCrypto } from '$lib/crypto-bridge.js';
+  import { recordSeenTransfer } from '$lib/device-store.js';
   import { pushToast } from '$lib/toast.svelte.js';
 
   let {
@@ -51,14 +52,22 @@
     }
 
     const senderDev = devices.find((d) => d.device_id === env.sender_device_id);
-    if (!senderDev?.public_identity) {
-      pushToast('error', 'Gönderici Doğrulanamadı', 'Gönderici cihazın açık anahtarı bulunamadı.');
+    if (!senderDev?.public_identity || senderDev.status !== 'trusted') {
+      pushToast('error', 'Gönderici Doğrulanamadı', 'Gönderici cihaz güvenilir değil veya iptal edilmiş.');
       return;
     }
 
     busyId = env.transfer_id;
     try {
       const latestEnvelope = (await getTransfer(env.transfer_id)) || env;
+      const freshTransfer = await recordSeenTransfer(
+        username,
+        latestEnvelope.transfer_id,
+        latestEnvelope.expires_at
+      );
+      if (!freshTransfer) {
+        throw new Error('Bu aktarım kimliği (transfer_id) daha önce işlenmiş (replay engellendi).');
+      }
       const { bundle, ack } = await vaultCrypto.openDeviceTransfer(
         localDevice.secretJson,
         senderDev.public_identity,
@@ -105,14 +114,22 @@
   async function handleDownloadBundle(env) {
     if (!localDevice) return;
     const senderDev = devices.find((d) => d.device_id === env.sender_device_id);
-    if (!senderDev?.public_identity) {
-      pushToast('error', 'Hata', 'Gönderici cihaz anahtarı bulunamadı.');
+    if (!senderDev?.public_identity || senderDev.status !== 'trusted') {
+      pushToast('error', 'Hata', 'Gönderici cihaz güvenilir değil veya iptal edilmiş.');
       return;
     }
 
     busyId = env.transfer_id;
     try {
       const latestEnvelope = (await getTransfer(env.transfer_id)) || env;
+      const freshTransfer = await recordSeenTransfer(
+        username,
+        latestEnvelope.transfer_id,
+        latestEnvelope.expires_at
+      );
+      if (!freshTransfer) {
+        throw new Error('Bu aktarım kimliği (transfer_id) daha önce işlenmiş (replay engellendi).');
+      }
       const { bundle, ack } = await vaultCrypto.openDeviceTransfer(
         localDevice.secretJson,
         senderDev.public_identity,

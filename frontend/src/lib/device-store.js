@@ -2,7 +2,8 @@ import { isTauriRuntime, tauriInvoke } from './runtime.js';
 
 const DB_NAME = 'crypt-app-device-v1';
 const STORE_NAME = 'devices';
-const DB_VERSION = 1;
+const SEEN_TRANSFERS_STORE = 'seen_transfers';
+const DB_VERSION = 2;
 
 function openDb() {
   return new Promise((resolve, reject) => {
@@ -15,6 +16,9 @@ function openDb() {
       const db = req.result;
       if (!db.objectStoreNames.contains(STORE_NAME)) {
         db.createObjectStore(STORE_NAME, { keyPath: 'userId' });
+      }
+      if (!db.objectStoreNames.contains(SEEN_TRANSFERS_STORE)) {
+        db.createObjectStore(SEEN_TRANSFERS_STORE, { keyPath: 'key' });
       }
     };
     req.onsuccess = () => resolve(req.result);
@@ -231,6 +235,35 @@ export async function completeOutbox(userId, opId) {
 }
 
 export async function recordSeenTransfer(userId, transferId, expiresAt) {
-  if (!isTauriRuntime() || !userId) return true;
-  return tauriInvoke('mobile_record_seen_transfer', { userId, transferId, expiresAt });
+  if (!userId || !transferId) return false;
+  if (isTauriRuntime()) {
+    return tauriInvoke('mobile_record_seen_transfer', { userId, transferId, expiresAt });
+  }
+  if (typeof window === 'undefined' || !window.indexedDB) {
+    return true;
+  }
+  const now = Math.floor(Date.now() / 1000);
+  if (expiresAt <= now) {
+    return false;
+  }
+  const db = await openDb();
+  try {
+    const key = `${userId}:${transferId}`;
+    const tx = db.transaction(SEEN_TRANSFERS_STORE, 'readwrite');
+    const store = tx.objectStore(SEEN_TRANSFERS_STORE);
+    const existing = await new Promise((resolve, reject) => {
+      const r = store.get(key);
+      r.onsuccess = () => resolve(r.result || null);
+      r.onerror = () => reject(r.error || new Error('IndexedDB replay okuma hatası'));
+    });
+    if (existing && existing.expiresAt > now) {
+      await txDone(tx);
+      return false;
+    }
+    store.put({ key, userId, transferId, expiresAt });
+    await txDone(tx);
+    return true;
+  } finally {
+    db.close();
+  }
 }

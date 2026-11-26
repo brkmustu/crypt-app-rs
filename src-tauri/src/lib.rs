@@ -1,8 +1,11 @@
 pub mod commands;
 pub mod ws_bridge;
 
+use std::sync::Arc;
+
 use mobile_store::{FileKeystoreProvider, KeystoreProvider, MobileStore};
 use tauri::Manager;
+use tokio::sync::Semaphore;
 
 use crate::commands::AppState;
 use crate::ws_bridge::WsBridgeState;
@@ -30,6 +33,7 @@ pub fn run() {
             app.manage(AppState {
                 store,
                 ws: WsBridgeState::new(),
+                argon2_permits: Arc::new(Semaphore::new(2)),
             });
             Ok(())
         })

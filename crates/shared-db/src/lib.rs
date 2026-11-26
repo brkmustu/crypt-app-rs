@@ -159,7 +159,7 @@ impl DbStore {
     /// Execute each DDL statement individually with safe handling for concurrent boot races
     /// (`pg_type_typname_nsp_index` duplicate catalog error when multiple services start together).
     pub async fn init_schema(&self) -> Result<(), DbError> {
-        let tables: [(&str, &str); 8] = [
+        let tables: [(&str, &str); 9] = [
             (
                 "users",
                 "CREATE TABLE IF NOT EXISTS users (
@@ -167,6 +167,14 @@ impl DbStore {
                     password_hash TEXT NOT NULL,
                     created_at BIGINT NOT NULL,
                     updated_at BIGINT NOT NULL
+                )",
+            ),
+            (
+                "tofu_bootstrap",
+                "CREATE TABLE IF NOT EXISTS tofu_bootstrap (
+                    user_id TEXT PRIMARY KEY,
+                    device_id TEXT NOT NULL,
+                    bootstrapped_at BIGINT NOT NULL
                 )",
             ),
             (
@@ -207,7 +215,7 @@ impl DbStore {
             (
                 "encrypted_vaults",
                 "CREATE TABLE IF NOT EXISTS encrypted_vaults (
-                    vault_id TEXT PRIMARY KEY,
+                    vault_id TEXT NOT NULL,
                     user_id TEXT NOT NULL,
                     parent_vault_id TEXT,
                     revision BIGINT NOT NULL,
@@ -215,7 +223,8 @@ impl DbStore {
                     updated_by_device_id TEXT NOT NULL,
                     created_at BIGINT NOT NULL,
                     updated_at BIGINT NOT NULL,
-                    deleted_at BIGINT
+                    deleted_at BIGINT,
+                    PRIMARY KEY (user_id, vault_id)
                 )",
             ),
             (
@@ -235,7 +244,7 @@ impl DbStore {
             (
                 "transfer_mailbox",
                 "CREATE TABLE IF NOT EXISTS transfer_mailbox (
-                    transfer_id TEXT PRIMARY KEY,
+                    transfer_id TEXT NOT NULL,
                     user_id TEXT NOT NULL,
                     sender_device_id TEXT NOT NULL,
                     recipient_device_id TEXT NOT NULL,
@@ -243,14 +252,17 @@ impl DbStore {
                     envelope_sha256 TEXT NOT NULL,
                     envelope_json TEXT NOT NULL,
                     created_at BIGINT NOT NULL,
-                    expires_at BIGINT NOT NULL
+                    expires_at BIGINT NOT NULL,
+                    PRIMARY KEY (user_id, transfer_id)
                 )",
             ),
             (
                 "seen_transfers",
                 "CREATE TABLE IF NOT EXISTS seen_transfers (
-                    transfer_id TEXT PRIMARY KEY,
-                    expires_at BIGINT NOT NULL
+                    user_id TEXT NOT NULL,
+                    transfer_id TEXT NOT NULL,
+                    expires_at BIGINT NOT NULL,
+                    PRIMARY KEY (user_id, transfer_id)
                 )",
             ),
         ];
@@ -301,7 +313,7 @@ impl DbStore {
                 .fetch_optional(&self.pool)
                 .await?;
             if existing.is_none() {
-                sqlx::query(
+                if let Err(err) = sqlx::query(
                     "INSERT INTO users (username, password_hash, created_at, updated_at) VALUES ($1, $2, $3, $4)",
                 )
                 .bind(username)
@@ -309,7 +321,12 @@ impl DbStore {
                 .bind(now_ts)
                 .bind(now_ts)
                 .execute(&self.pool)
-                .await?;
+                .await
+                {
+                    if !is_unique_violation(&err) {
+                        return Err(DbError::Sqlx(err));
+                    }
+                }
             }
         }
         Ok(())
@@ -336,6 +353,37 @@ impl DbStore {
         Ok(row.try_get("cnt")?)
     }
 
+    pub async fn count_all_devices(&self, user_id: &str) -> Result<i64, DbError> {
+        let row = sqlx::query("SELECT COUNT(*) AS cnt FROM devices WHERE user_id = $1")
+            .bind(user_id)
+            .fetch_one(&self.pool)
+            .await?;
+        Ok(row.try_get("cnt")?)
+    }
+
+    /// Atomically claim the one-time TOFU first-device slot for `user_id`.
+    /// Prevents concurrent TOFU self-approval races and re-TOFU after revoking all devices.
+    pub async fn claim_tofu_bootstrap(
+        &self,
+        user_id: &str,
+        device_id: &str,
+        now_ts: i64,
+    ) -> Result<bool, DbError> {
+        match sqlx::query(
+            "INSERT INTO tofu_bootstrap (user_id, device_id, bootstrapped_at) VALUES ($1, $2, $3)",
+        )
+        .bind(user_id)
+        .bind(device_id)
+        .bind(now_ts)
+        .execute(&self.pool)
+        .await
+        {
+            Ok(_) => Ok(true),
+            Err(err) if is_unique_violation(&err) => Ok(false),
+            Err(err) => Err(DbError::Sqlx(err)),
+        }
+    }
+
     pub async fn get_device(&self, device_id: &str) -> Result<Option<DeviceRecord>, DbError> {
         let row = sqlx::query(
             "SELECT device_id, user_id, device_name, platform, status, public_identity_json,
@@ -355,7 +403,7 @@ impl DbStore {
         let rows = sqlx::query(
             "SELECT device_id, user_id, device_name, platform, status, public_identity_json,
                     trust_cert_json, sas_code, created_at, approved_at, revoked_at
-             FROM devices WHERE user_id = $1 ORDER BY created_at ASC",
+             FROM devices WHERE user_id = $1 ORDER BY created_at ASC LIMIT 100",
         )
         .bind(user_id)
         .fetch_all(&self.pool)
@@ -376,7 +424,7 @@ impl DbStore {
             )));
         }
 
-        sqlx::query(
+        if let Err(err) = sqlx::query(
             "INSERT INTO devices (
                 device_id, user_id, device_name, platform, status,
                 public_identity_json, trust_cert_json, sas_code,
@@ -395,7 +443,16 @@ impl DbStore {
         .bind(rec.approved_at)
         .bind(rec.revoked_at)
         .execute(&self.pool)
-        .await?;
+        .await
+        {
+            if is_unique_violation(&err) {
+                return Err(DbError::Conflict(format!(
+                    "Device '{}' is already registered",
+                    rec.device_id
+                )));
+            }
+            return Err(DbError::Sqlx(err));
+        }
 
         Ok(())
     }
@@ -463,11 +520,17 @@ impl DbStore {
             .fetch_optional(&self.pool)
             .await?;
         if existing.is_none() {
-            sqlx::query("INSERT INTO jwt_revocations (jti, expires_at) VALUES ($1, $2)")
-                .bind(jti)
-                .bind(expires_at)
-                .execute(&self.pool)
-                .await?;
+            if let Err(err) =
+                sqlx::query("INSERT INTO jwt_revocations (jti, expires_at) VALUES ($1, $2)")
+                    .bind(jti)
+                    .bind(expires_at.saturating_add(5))
+                    .execute(&self.pool)
+                    .await
+            {
+                if !is_unique_violation(&err) {
+                    return Err(DbError::Sqlx(err));
+                }
+            }
         }
         Ok(())
     }
@@ -483,10 +546,15 @@ impl DbStore {
     }
 
     pub async fn create_challenge(&self, rec: &AuthChallengeRecord) -> Result<(), DbError> {
-        sqlx::query("DELETE FROM auth_challenges WHERE expires_at < $1")
-            .bind(rec.created_at)
-            .execute(&self.pool)
-            .await?;
+        sqlx::query(
+            "DELETE FROM auth_challenges
+             WHERE expires_at < $1 OR (user_id = $2 AND device_id = $3 AND used_at IS NULL)",
+        )
+        .bind(rec.created_at)
+        .bind(&rec.user_id)
+        .bind(&rec.device_id)
+        .execute(&self.pool)
+        .await?;
 
         sqlx::query(
             "INSERT INTO auth_challenges (
@@ -556,9 +624,10 @@ impl DbStore {
         expected_revision: Option<i64>,
     ) -> Result<EncryptedVaultRecord, DbError> {
         let existing = sqlx::query(
-            "SELECT user_id, revision, created_at FROM encrypted_vaults WHERE vault_id = $1",
+            "SELECT revision, created_at FROM encrypted_vaults WHERE vault_id = $1 AND user_id = $2",
         )
         .bind(&rec.vault_id)
+        .bind(&rec.user_id)
         .fetch_optional(&self.pool)
         .await?;
 
@@ -571,7 +640,7 @@ impl DbStore {
                     ));
                 }
 
-                sqlx::query(
+                if let Err(err) = sqlx::query(
                     "INSERT INTO encrypted_vaults (
                         vault_id, user_id, parent_vault_id, revision, vault_blob_json,
                         updated_by_device_id, created_at, updated_at, deleted_at
@@ -586,15 +655,19 @@ impl DbStore {
                 .bind(rec.created_at)
                 .bind(rec.updated_at)
                 .execute(&self.pool)
-                .await?;
+                .await
+                {
+                    if is_unique_violation(&err) {
+                        return Err(DbError::Conflict(
+                            "Concurrent vault creation conflict".to_string(),
+                        ));
+                    }
+                    return Err(DbError::Sqlx(err));
+                }
 
                 Ok(rec.clone())
             }
             Some(row) => {
-                let owner: String = row.try_get("user_id")?;
-                if owner != rec.user_id {
-                    return Err(DbError::NotFound);
-                }
                 let current_rev: i64 = row.try_get("revision")?;
                 let created_at: i64 = row.try_get("created_at")?;
                 if expected_revision != Some(current_rev) || rec.revision != current_rev + 1 {
@@ -604,7 +677,7 @@ impl DbStore {
                     )));
                 }
 
-                sqlx::query(
+                let res = sqlx::query(
                     "UPDATE encrypted_vaults
                      SET parent_vault_id = $1, revision = $2, vault_blob_json = $3,
                          updated_by_device_id = $4, updated_at = $5, deleted_at = NULL
@@ -620,6 +693,12 @@ impl DbStore {
                 .bind(current_rev)
                 .execute(&self.pool)
                 .await?;
+
+                if res.rows_affected() != 1 {
+                    return Err(DbError::Conflict(
+                        "Concurrent vault revision conflict".to_string(),
+                    ));
+                }
 
                 let mut saved = rec.clone();
                 saved.created_at = created_at;
@@ -650,6 +729,14 @@ impl DbStore {
         }
     }
 
+    pub async fn count_user_vaults(&self, user_id: &str) -> Result<i64, DbError> {
+        let row = sqlx::query("SELECT COUNT(*) AS cnt FROM encrypted_vaults WHERE user_id = $1")
+            .bind(user_id)
+            .fetch_one(&self.pool)
+            .await?;
+        Ok(row.try_get("cnt")?)
+    }
+
     pub async fn list_encrypted_vaults(
         &self,
         user_id: &str,
@@ -662,7 +749,8 @@ impl DbStore {
                             updated_by_device_id, created_at, updated_at, deleted_at
                      FROM encrypted_vaults
                      WHERE user_id = $1 AND updated_at >= $2
-                     ORDER BY updated_at ASC",
+                     ORDER BY updated_at ASC
+                     LIMIT 500",
                 )
                 .bind(user_id)
                 .bind(since)
@@ -675,7 +763,8 @@ impl DbStore {
                             updated_by_device_id, created_at, updated_at, deleted_at
                      FROM encrypted_vaults
                      WHERE user_id = $1
-                     ORDER BY updated_at ASC",
+                     ORDER BY updated_at ASC
+                     LIMIT 500",
                 )
                 .bind(user_id)
                 .fetch_all(&self.pool)
@@ -733,6 +822,14 @@ impl DbStore {
         }
     }
 
+    pub async fn count_user_chunks(&self, user_id: &str) -> Result<i64, DbError> {
+        let row = sqlx::query("SELECT COUNT(*) AS cnt FROM encrypted_chunks WHERE user_id = $1")
+            .bind(user_id)
+            .fetch_one(&self.pool)
+            .await?;
+        Ok(row.try_get("cnt")?)
+    }
+
     pub async fn put_encrypted_chunk(&self, rec: &EncryptedChunkRecord) -> Result<(), DbError> {
         let existing = sqlx::query(
             "SELECT vault_id, file_id FROM encrypted_chunks WHERE user_id = $1 AND blob_id = $2",
@@ -753,7 +850,7 @@ impl DbStore {
             ));
         }
 
-        sqlx::query(
+        if let Err(err) = sqlx::query(
             "INSERT INTO encrypted_chunks (
                 user_id, blob_id, vault_id, file_id, chunk_index, chunk_json, size_bytes, created_at
              ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
@@ -767,7 +864,15 @@ impl DbStore {
         .bind(rec.size_bytes)
         .bind(rec.created_at)
         .execute(&self.pool)
-        .await?;
+        .await
+        {
+            if is_unique_violation(&err) {
+                return Err(DbError::Conflict(
+                    "Concurrent chunk conflict on blob_id".to_string(),
+                ));
+            }
+            return Err(DbError::Sqlx(err));
+        }
 
         Ok(())
     }
@@ -801,35 +906,71 @@ impl DbStore {
         }
     }
 
+    pub async fn count_pending_transfers_for_user(
+        &self,
+        user_id: &str,
+        now_ts: i64,
+    ) -> Result<i64, DbError> {
+        let row = sqlx::query(
+            "SELECT COUNT(*) AS cnt FROM transfer_mailbox WHERE user_id = $1 AND expires_at >= $2",
+        )
+        .bind(user_id)
+        .bind(now_ts)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(row.try_get("cnt")?)
+    }
+
+    pub async fn prune_expired_transfers(&self, now_ts: i64) -> Result<u64, DbError> {
+        let m = sqlx::query("DELETE FROM transfer_mailbox WHERE expires_at < $1")
+            .bind(now_ts)
+            .execute(&self.pool)
+            .await?;
+        let _ = sqlx::query("DELETE FROM seen_transfers WHERE expires_at < $1")
+            .bind(now_ts)
+            .execute(&self.pool)
+            .await?;
+        Ok(m.rows_affected())
+    }
+
     pub async fn enqueue_transfer(
         &self,
         rec: &TransferMailboxRecord,
         now_ts: i64,
     ) -> Result<(), DbError> {
-        sqlx::query("DELETE FROM transfer_mailbox WHERE expires_at < $1")
-            .bind(now_ts)
-            .execute(&self.pool)
-            .await?;
-        sqlx::query("DELETE FROM seen_transfers WHERE expires_at < $1")
-            .bind(now_ts)
-            .execute(&self.pool)
-            .await?;
+        self.prune_expired_transfers(now_ts).await?;
 
-        let seen = sqlx::query("SELECT transfer_id FROM seen_transfers WHERE transfer_id = $1")
-            .bind(&rec.transfer_id)
-            .fetch_optional(&self.pool)
-            .await?;
+        let seen = sqlx::query(
+            "SELECT transfer_id FROM seen_transfers WHERE user_id = $1 AND transfer_id = $2",
+        )
+        .bind(&rec.user_id)
+        .bind(&rec.transfer_id)
+        .fetch_optional(&self.pool)
+        .await?;
         if seen.is_some() {
-            return Err(DbError::Conflict("Duplicate transfer_id replay rejected".to_string()));
+            return Err(DbError::Conflict(
+                "Duplicate transfer_id replay rejected".to_string(),
+            ));
         }
 
-        sqlx::query("INSERT INTO seen_transfers (transfer_id, expires_at) VALUES ($1, $2)")
-            .bind(&rec.transfer_id)
-            .bind(rec.expires_at)
-            .execute(&self.pool)
-            .await?;
+        if let Err(err) = sqlx::query(
+            "INSERT INTO seen_transfers (user_id, transfer_id, expires_at) VALUES ($1, $2, $3)",
+        )
+        .bind(&rec.user_id)
+        .bind(&rec.transfer_id)
+        .bind(rec.expires_at)
+        .execute(&self.pool)
+        .await
+        {
+            if is_unique_violation(&err) {
+                return Err(DbError::Conflict(
+                    "Duplicate transfer_id replay rejected".to_string(),
+                ));
+            }
+            return Err(DbError::Sqlx(err));
+        }
 
-        sqlx::query(
+        if let Err(err) = sqlx::query(
             "INSERT INTO transfer_mailbox (
                 transfer_id, user_id, sender_device_id, recipient_device_id,
                 mode, envelope_sha256, envelope_json, created_at, expires_at
@@ -845,7 +986,15 @@ impl DbStore {
         .bind(rec.created_at)
         .bind(rec.expires_at)
         .execute(&self.pool)
-        .await?;
+        .await
+        {
+            if is_unique_violation(&err) {
+                return Err(DbError::Conflict(
+                    "Duplicate transfer_id replay rejected".to_string(),
+                ));
+            }
+            return Err(DbError::Sqlx(err));
+        }
 
         Ok(())
     }
@@ -861,7 +1010,8 @@ impl DbStore {
                     mode, envelope_sha256, envelope_json, created_at, expires_at
              FROM transfer_mailbox
              WHERE user_id = $1 AND recipient_device_id = $2 AND expires_at >= $3
-             ORDER BY created_at ASC",
+             ORDER BY created_at ASC
+             LIMIT 200",
         )
         .bind(user_id)
         .bind(recipient_device_id)
@@ -919,6 +1069,19 @@ impl DbStore {
         .await?;
         Ok(res.rows_affected() == 1)
     }
+}
+
+fn is_unique_violation(err: &sqlx::Error) -> bool {
+    if err
+        .as_database_error()
+        .and_then(|d| d.code())
+        .as_deref()
+        == Some("23505")
+    {
+        return true;
+    }
+    let msg = err.to_string().to_ascii_lowercase();
+    msg.contains("23505") || msg.contains("duplicate") || msg.contains("unique")
 }
 
 fn decode_vault_row(row: &PgRow) -> Result<EncryptedVaultRecord, DbError> {

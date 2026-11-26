@@ -2,7 +2,9 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
+use hkdf::Hkdf;
 use serde::{Deserialize, Serialize};
+use sha2::Sha512;
 use uuid::Uuid;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
@@ -20,6 +22,8 @@ pub const VAULT_FORMAT_VERSION: u8 = 1;
 pub const VAULT_CRYPTO_SUITE: &str =
     "VAULT-V1-ARGON2ID-HKDFSHA512-AES256GCMSIV-XCHACHA20POLY1305";
 pub const MAX_VAULT_DEPTH: usize = 16;
+pub const MAX_KEY_SLOTS: usize = 8;
+pub const MAX_PASSWORD_SLOTS: usize = 2;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -52,6 +56,7 @@ pub struct VaultBlob {
     pub parent_vault_id: Option<String>,
     pub revision: u64,
     pub key_slots: Vec<KeySlot>,
+    pub key_slots_mac_b64: String,
     pub nonce_inner_b64: String,
     pub nonce_outer_b64: String,
     pub ciphertext_b64: String,
@@ -168,13 +173,23 @@ impl UnlockedVault {
         Ok((child_blob, recovery))
     }
 
-    /// Unlock a direct child `NestedVault` inside this vault, automatically enforcing lineage.
+    /// Unlock a direct child `NestedVault` inside this vault, automatically enforcing lineage and depth progression.
     pub fn unlock_child_with_password(
         &self,
         child_blob: &VaultBlob,
         password: &str,
     ) -> Result<UnlockedVault, VaultError> {
-        child_blob.unlock_with_password(password, Some(self.vault_id.as_str()))
+        let expected_depth = self
+            .payload
+            .depth
+            .checked_add(1)
+            .filter(|&d| d <= MAX_VAULT_DEPTH)
+            .ok_or(VaultError::UnlockFailed)?;
+        let unlocked = child_blob.unlock_with_password(password, Some(self.vault_id.as_str()))?;
+        if unlocked.payload.depth != expected_depth {
+            return Err(VaultError::UnlockFailed);
+        }
+        Ok(unlocked)
     }
 }
 
@@ -206,7 +221,7 @@ impl VaultBlob {
                 "parent_vault_id must not be empty".to_string(),
             ));
         }
-        if payload.depth == 0 || payload.depth > MAX_VAULT_DEPTH {
+        if payload.depth < 2 || payload.depth > MAX_VAULT_DEPTH {
             return Err(VaultError::DepthLimitExceeded(MAX_VAULT_DEPTH));
         }
         Self::create_internal(
@@ -254,6 +269,12 @@ impl VaultBlob {
         };
 
         let revision = 1;
+        let key_slots_mac_b64 = compute_key_slots_mac(
+            &dek,
+            &vault_id,
+            parent_vault_id.as_deref(),
+            &key_slots,
+        )?;
         let (nonce_inner, nonce_outer, ciphertext) = encrypt_vault_body(
             &vault_id,
             parent_vault_id.as_deref(),
@@ -270,6 +291,7 @@ impl VaultBlob {
                 parent_vault_id,
                 revision,
                 key_slots,
+                key_slots_mac_b64,
                 nonce_inner_b64: BASE64.encode(nonce_inner),
                 nonce_outer_b64: BASE64.encode(nonce_outer),
                 ciphertext_b64: BASE64.encode(ciphertext),
@@ -356,13 +378,19 @@ impl VaultBlob {
         dek: &[u8; 32],
         updated_payload: &VaultPayload,
     ) -> Result<Self, VaultError> {
-        if self.version != VAULT_FORMAT_VERSION || self.suite != VAULT_CRYPTO_SUITE {
+        if self.version != VAULT_FORMAT_VERSION
+            || self.suite != VAULT_CRYPTO_SUITE
+            || self.vault_id.trim().is_empty()
+            || self.revision == 0
+            || self.key_slots.is_empty()
+            || self.key_slots.len() > MAX_KEY_SLOTS
+        {
             return Err(VaultError::UnlockFailed);
         }
-        if updated_payload.depth == 0 || updated_payload.depth > MAX_VAULT_DEPTH {
-            return Err(VaultError::DepthLimitExceeded(MAX_VAULT_DEPTH));
-        }
+        validate_depth_for_parent(self.parent_vault_id.as_deref(), updated_payload.depth)
+            .map_err(|_| VaultError::DepthLimitExceeded(MAX_VAULT_DEPTH))?;
         validate_child_lineage(&self.vault_id, updated_payload)?;
+        self.verify_key_slots_mac(dek)?;
 
         let next_revision = self
             .revision
@@ -384,6 +412,7 @@ impl VaultBlob {
             parent_vault_id: self.parent_vault_id.clone(),
             revision: next_revision,
             key_slots: self.key_slots.clone(),
+            key_slots_mac_b64: self.key_slots_mac_b64.clone(),
             nonce_inner_b64: BASE64.encode(nonce_inner),
             nonce_outer_b64: BASE64.encode(nonce_outer),
             ciphertext_b64: BASE64.encode(ciphertext),
@@ -397,6 +426,7 @@ impl VaultBlob {
         new_password: &str,
         new_kdf: KdfParams,
     ) -> Result<(), VaultError> {
+        self.verify_key_slots_mac(dek)?;
         let new_slot = wrap_dek_with_password(
             &self.vault_id,
             self.parent_vault_id.as_deref(),
@@ -407,11 +437,23 @@ impl VaultBlob {
         self.key_slots
             .retain(|slot| !matches!(slot.kind, KeySlotKind::Password { .. }));
         self.key_slots.insert(0, new_slot);
+        self.key_slots_mac_b64 = compute_key_slots_mac(
+            dek,
+            &self.vault_id,
+            self.parent_vault_id.as_deref(),
+            &self.key_slots,
+        )?;
         Ok(())
     }
 
     /// Add an optional offline `RecoveryKey` slot wrapping the existing `DEK`.
     pub fn add_recovery_key(&mut self, dek: &[u8; 32]) -> Result<RecoveryKey, VaultError> {
+        self.verify_key_slots_mac(dek)?;
+        if self.key_slots.len() >= MAX_KEY_SLOTS {
+            return Err(VaultError::InvalidInput(format!(
+                "Maximum key slots ({MAX_KEY_SLOTS}) reached"
+            )));
+        }
         let recovery = RecoveryKey::generate()?;
         let slot = wrap_dek_with_recovery_key(
             &self.vault_id,
@@ -420,11 +462,18 @@ impl VaultBlob {
             &recovery,
         )?;
         self.key_slots.push(slot);
+        self.key_slots_mac_b64 = compute_key_slots_mac(
+            dek,
+            &self.vault_id,
+            self.parent_vault_id.as_deref(),
+            &self.key_slots,
+        )?;
         Ok(recovery)
     }
 
     /// Revoke all `RecoveryKey` slots while guaranteeing at least one `Password` slot stays intact.
-    pub fn revoke_recovery_keys(&mut self) -> Result<(), VaultError> {
+    pub fn revoke_recovery_keys(&mut self, dek: &[u8; 32]) -> Result<(), VaultError> {
+        self.verify_key_slots_mac(dek)?;
         let has_password = self
             .key_slots
             .iter()
@@ -436,6 +485,12 @@ impl VaultBlob {
         }
         self.key_slots
             .retain(|slot| !matches!(slot.kind, KeySlotKind::RecoveryKey { .. }));
+        self.key_slots_mac_b64 = compute_key_slots_mac(
+            dek,
+            &self.vault_id,
+            self.parent_vault_id.as_deref(),
+            &self.key_slots,
+        )?;
         Ok(())
     }
 
@@ -456,9 +511,8 @@ impl VaultBlob {
                 ));
             }
         }
-        if new_depth == 0 || new_depth > MAX_VAULT_DEPTH {
-            return Err(VaultError::DepthLimitExceeded(MAX_VAULT_DEPTH));
-        }
+        validate_depth_for_parent(new_parent_id.as_deref(), new_depth)
+            .map_err(|_| VaultError::DepthLimitExceeded(MAX_VAULT_DEPTH))?;
         let mut payload = unlocked.payload.clone();
         payload.depth = new_depth;
         // Nested children inside `payload` still reference their parent's ID (`unlocked.vault_id`),
@@ -487,7 +541,16 @@ impl VaultBlob {
             None
         };
 
-        let revision = unlocked.revision.saturating_add(1);
+        let revision = unlocked
+            .revision
+            .checked_add(1)
+            .ok_or_else(|| VaultError::InvalidInput("Vault revision overflow".to_string()))?;
+        let key_slots_mac_b64 = compute_key_slots_mac(
+            unlocked.dek(),
+            &unlocked.vault_id,
+            new_parent_id.as_deref(),
+            &key_slots,
+        )?;
         let (nonce_inner, nonce_outer, ciphertext) = encrypt_vault_body(
             &unlocked.vault_id,
             new_parent_id.as_deref(),
@@ -504,6 +567,7 @@ impl VaultBlob {
                 parent_vault_id: new_parent_id,
                 revision,
                 key_slots,
+                key_slots_mac_b64,
                 nonce_inner_b64: BASE64.encode(nonce_inner),
                 nonce_outer_b64: BASE64.encode(nonce_outer),
                 ciphertext_b64: BASE64.encode(ciphertext),
@@ -527,8 +591,39 @@ impl VaultBlob {
             || self.vault_id.trim().is_empty()
             || self.revision == 0
             || self.key_slots.is_empty()
+            || self.key_slots.len() > MAX_KEY_SLOTS
             || self.parent_vault_id.as_deref() != expected_parent_id
         {
+            return Err(VaultError::UnlockFailed);
+        }
+        let password_slot_count = self
+            .key_slots
+            .iter()
+            .filter(|slot| matches!(slot.kind, KeySlotKind::Password { .. }))
+            .count();
+        if password_slot_count > MAX_PASSWORD_SLOTS {
+            return Err(VaultError::UnlockFailed);
+        }
+        Ok(())
+    }
+
+    fn verify_key_slots_mac(&self, dek: &[u8; 32]) -> Result<(), VaultError> {
+        let expected_b64 = compute_key_slots_mac(
+            dek,
+            &self.vault_id,
+            self.parent_vault_id.as_deref(),
+            &self.key_slots,
+        )?;
+        let expected = expected_b64.as_bytes();
+        let actual = self.key_slots_mac_b64.as_bytes();
+        if expected.len() != actual.len() {
+            return Err(VaultError::UnlockFailed);
+        }
+        let mut diff = 0u8;
+        for (a, b) in expected.iter().zip(actual.iter()) {
+            diff |= a ^ b;
+        }
+        if diff != 0 {
             return Err(VaultError::UnlockFailed);
         }
         Ok(())
@@ -602,6 +697,8 @@ impl VaultBlob {
         &self,
         dek: Zeroizing<[u8; 32]>,
     ) -> Result<UnlockedVault, VaultError> {
+        self.verify_key_slots_mac(&dek)?;
+
         let nonce_inner: [u8; NONCE_INNER_LEN] = BASE64
             .decode(&self.nonce_inner_b64)
             .map_err(|_| VaultError::UnlockFailed)?
@@ -652,7 +749,7 @@ impl VaultBlob {
         let raw_json = unpad_payload(&padded)?;
         let payload: VaultPayload =
             serde_json::from_slice(&raw_json).map_err(|_| VaultError::UnlockFailed)?;
-        if payload.depth == 0 || payload.depth > MAX_VAULT_DEPTH {
+        if validate_depth_for_parent(self.parent_vault_id.as_deref(), payload.depth).is_err() {
             return Err(VaultError::UnlockFailed);
         }
 
@@ -664,6 +761,62 @@ impl VaultBlob {
             payload,
         })
     }
+}
+
+fn validate_depth_for_parent(
+    parent_vault_id: Option<&str>,
+    depth: usize,
+) -> Result<(), VaultError> {
+    match parent_vault_id {
+        None if depth == 1 => Ok(()),
+        Some(_) if (2..=MAX_VAULT_DEPTH).contains(&depth) => Ok(()),
+        _ => Err(VaultError::DepthLimitExceeded(MAX_VAULT_DEPTH)),
+    }
+}
+
+fn compute_key_slots_mac(
+    dek: &[u8; 32],
+    vault_id: &str,
+    parent_vault_id: Option<&str>,
+    key_slots: &[KeySlot],
+) -> Result<String, VaultError> {
+    let mut msg = AadBuilder::new();
+    msg.push_str("crypt-app:vault-slots-mac:v1")?;
+    msg.push_u8(VAULT_FORMAT_VERSION);
+    msg.push_str(VAULT_CRYPTO_SUITE)?;
+    msg.push_str(vault_id)?;
+    msg.push_opt_str(parent_vault_id)?;
+    let count = u32::try_from(key_slots.len())
+        .map_err(|_| VaultError::InvalidInput("Too many key slots".to_string()))?;
+    msg.push_u32(count);
+
+    for slot in key_slots {
+        msg.push_str(&slot.slot_id)?;
+        match &slot.kind {
+            KeySlotKind::Password { kdf, salt_b64 } => {
+                msg.push_str("password")?;
+                msg.push_u32(kdf.m_cost_kib);
+                msg.push_u32(kdf.t_cost);
+                msg.push_u32(kdf.p_cost);
+                msg.push_str(salt_b64)?;
+            }
+            KeySlotKind::RecoveryKey { salt_b64, key_hint } => {
+                msg.push_str("recovery_key")?;
+                msg.push_str(salt_b64)?;
+                msg.push_str(key_hint)?;
+            }
+        }
+        msg.push_str(&slot.nonce_inner_b64)?;
+        msg.push_str(&slot.nonce_outer_b64)?;
+        msg.push_str(&slot.wrapped_dek_b64)?;
+    }
+
+    let transcript = msg.finish();
+    let hk = Hkdf::<Sha512>::new(Some(dek), &transcript);
+    let mut mac = [0u8; 32];
+    hk.expand(b"crypt-app:key-slots-mac:v1", &mut mac)
+        .map_err(|_| VaultError::CryptoError)?;
+    Ok(BASE64.encode(mac))
 }
 
 fn validate_child_lineage(vault_id: &str, payload: &VaultPayload) -> Result<(), VaultError> {

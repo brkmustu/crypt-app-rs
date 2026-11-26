@@ -261,15 +261,33 @@ fn recovery_key_unlock_display_roundtrip_and_revocation() {
         .expect("unlock via recovery");
     assert_eq!(unlocked.payload.metadata.name, "Recoverable");
 
-    // Revoke recovery keys and confirm rejection
-    vault.revoke_recovery_keys().expect("revoke recovery");
+    // Revoke recovery keys and confirm rejection (also verify key_slots MAC blocks resurrection)
+    let before_revoke_slot = vault.key_slots[1].clone();
+    vault
+        .revoke_recovery_keys(unlocked.dek())
+        .expect("revoke recovery");
     assert_eq!(
         vault
             .unlock_with_recovery_key(&parsed_recovery, None)
             .unwrap_err(),
         VaultError::UnlockFailed
     );
-    // Primary password still works
+    // Attempting to resurrect the revoked RecoveryKey slot fails MAC verification even against old password
+    let mut resurrected = vault.clone();
+    resurrected.key_slots.push(before_revoke_slot);
+    assert_eq!(
+        resurrected
+            .unlock_with_recovery_key(&parsed_recovery, None)
+            .unwrap_err(),
+        VaultError::UnlockFailed
+    );
+    assert_eq!(
+        resurrected
+            .unlock_with_password("primary-pass-789", None)
+            .unwrap_err(),
+        VaultError::UnlockFailed
+    );
+    // Primary password still works on legitimate vault
     assert!(vault.unlock_with_password("primary-pass-789", None).is_ok());
 }
 
@@ -423,6 +441,14 @@ fn chunked_file_aead_roundtrip_and_tamper_resistance() {
     // Wrong vault_id -> FileDecryptFailed
     assert_eq!(
         decrypt_file_chunks("other-vault", &manifest, &chunks).unwrap_err(),
+        VaultError::FileDecryptFailed
+    );
+
+    // Oversized manifest total_plaintext_bytes rejected prior to allocation without OOM
+    let mut bad_total = manifest.clone();
+    bad_total.total_plaintext_bytes = u64::MAX / 2;
+    assert_eq!(
+        decrypt_file_chunks(vault_id, &bad_total, &chunks).unwrap_err(),
         VaultError::FileDecryptFailed
     );
 }

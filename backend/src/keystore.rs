@@ -100,7 +100,7 @@ struct KeyStoreMetadataFile {
     version: u8,
     suite: String,
     active_key_id: String,
-    keys: HashMap<String, serde_json::Value>,
+    keys: HashMap<String, serde::de::IgnoredAny>,
 }
 
 /// Persistent keystore supporting key rotation via `key_id`.
@@ -352,8 +352,10 @@ impl KeyStore {
 
     /// Load only public metadata without decoding secret keys into memory (`key-gate` startup).
     pub fn load_metadata_from_file(path: &Path) -> Result<PublicKeyMetadata, CryptError> {
-        let raw = fs::read(path)
-            .map_err(|e| CryptError::KeyStoreError(format!("Cannot read keystore: {e}")))?;
+        let raw = Zeroizing::new(
+            fs::read(path)
+                .map_err(|e| CryptError::KeyStoreError(format!("Cannot read keystore: {e}")))?,
+        );
         let parsed: KeyStoreMetadataFile = serde_json::from_slice(&raw)
             .map_err(|e| CryptError::KeyStoreError(format!("Invalid keystore JSON: {e}")))?;
 

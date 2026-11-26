@@ -67,6 +67,17 @@
     unlockedStack = [];
     unlockTarget = null;
     unlockSecret = '';
+    recoveryDisplayModal = null;
+    showCreateRoot = false;
+    createPassword = '';
+    showCreateChild = false;
+    childPassword = '';
+    showRotateModal = false;
+    rotateNewPassword = '';
+    showTransferModal = false;
+    noteBody = '';
+    secretValue = '';
+    secretNotes = '';
     revealedSecretIds = {};
   }
 
@@ -1019,7 +1030,10 @@
       <div class="flex justify-end gap-2 pt-2">
         <button
           type="button"
-          onclick={() => (showCreateRoot = false)}
+          onclick={() => {
+            showCreateRoot = false;
+            createPassword = '';
+          }}
           class="cursor-pointer rounded-xl bg-slate-800 px-4 py-2 text-xs text-slate-300"
         >
           İptal
@@ -1073,7 +1087,10 @@
       <div class="flex justify-end gap-2 pt-2">
         <button
           type="button"
-          onclick={() => (showCreateChild = false)}
+          onclick={() => {
+            showCreateChild = false;
+            childPassword = '';
+          }}
           class="cursor-pointer rounded-xl bg-slate-800 px-4 py-2 text-xs text-slate-300"
         >
           İptal
@@ -1167,7 +1184,10 @@
       <div class="flex justify-end gap-2">
         <button
           type="button"
-          onclick={() => (showRotateModal = false)}
+          onclick={() => {
+            showRotateModal = false;
+            rotateNewPassword = '';
+          }}
           class="cursor-pointer rounded-xl bg-slate-800 px-4 py-2 text-xs text-slate-300"
         >
           İptal

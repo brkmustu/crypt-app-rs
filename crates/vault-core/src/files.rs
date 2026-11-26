@@ -7,8 +7,8 @@ use uuid::Uuid;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::cascade::{
-    AadBuilder, CascadeKeyPair, NONCE_INNER_LEN, NONCE_OUTER_LEN, cascade_decrypt,
-    cascade_encrypt, derive_cascade_keys_from_ikm,
+    AadBuilder, CascadeKeyPair, MIN_CASCADE_CIPHERTEXT_LEN, NONCE_INNER_LEN, NONCE_OUTER_LEN,
+    cascade_decrypt, cascade_encrypt, derive_cascade_keys_from_ikm,
 };
 use crate::error::VaultError;
 
@@ -16,6 +16,7 @@ pub const FILE_CHUNK_CRYPTO_SUITE: &str =
     "FILECHUNK-V1-HKDFSHA512-AES256GCMSIV-XCHACHA20POLY1305";
 pub const DEFAULT_CHUNK_SIZE: usize = 256 * 1024;
 pub const MAX_CHUNK_SIZE: usize = 4 * 1024 * 1024;
+pub const MAX_IN_MEMORY_FILE_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ChunkRef {
@@ -171,9 +172,44 @@ pub fn decrypt_file_chunks(
 ) -> Result<Zeroizing<Vec<u8>>, VaultError> {
     if vault_id.trim().is_empty()
         || manifest.chunk_count == 0
+        || manifest.chunk_size == 0
+        || manifest.chunk_size as usize > MAX_CHUNK_SIZE
+        || manifest.total_plaintext_bytes > MAX_IN_MEMORY_FILE_BYTES
+        || manifest.total_plaintext_bytes
+            > u64::from(manifest.chunk_count).saturating_mul(u64::from(manifest.chunk_size))
         || manifest.chunks.len() != manifest.chunk_count as usize
         || chunks.len() != manifest.chunk_count as usize
     {
+        return Err(VaultError::FileDecryptFailed);
+    }
+
+    let min_ct = u64::try_from(MIN_CASCADE_CIPHERTEXT_LEN).unwrap_or(32);
+    let max_ct = u64::try_from(MAX_CHUNK_SIZE + MIN_CASCADE_CIPHERTEXT_LEN)
+        .map_err(|_| VaultError::FileDecryptFailed)?;
+    let mut declared_plaintext_sum = 0u64;
+    for (idx_u32, (chunk_ref, chunk)) in manifest.chunks.iter().zip(chunks.iter()).enumerate() {
+        let idx = u32::try_from(idx_u32).map_err(|_| VaultError::FileDecryptFailed)?;
+        let expected_final = idx == manifest.chunk_count - 1;
+        if chunk_ref.index != idx
+            || chunk.index != idx
+            || chunk.file_id != manifest.file_id
+            || chunk.is_final != expected_final
+            || chunk_ref.ciphertext_len < min_ct
+            || chunk_ref.ciphertext_len > max_ct
+        {
+            return Err(VaultError::FileDecryptFailed);
+        }
+        let expected_b64_len = (chunk_ref.ciphertext_len as usize)
+            .div_ceil(3)
+            .saturating_mul(4);
+        if chunk.ciphertext_b64.len() != expected_b64_len {
+            return Err(VaultError::FileDecryptFailed);
+        }
+        declared_plaintext_sum = declared_plaintext_sum
+            .checked_add(chunk_ref.ciphertext_len - min_ct)
+            .ok_or(VaultError::FileDecryptFailed)?;
+    }
+    if declared_plaintext_sum != manifest.total_plaintext_bytes {
         return Err(VaultError::FileDecryptFailed);
     }
 
@@ -191,21 +227,16 @@ pub fn decrypt_file_chunks(
 
     let expected_cap = usize::try_from(manifest.total_plaintext_bytes)
         .map_err(|_| VaultError::FileDecryptFailed)?;
-    let mut output = Zeroizing::new(Vec::with_capacity(expected_cap));
+    let mut output_buf = Vec::new();
+    output_buf
+        .try_reserve_exact(expected_cap)
+        .map_err(|_| VaultError::FileDecryptFailed)?;
+    let mut output = Zeroizing::new(output_buf);
 
     for idx_u32 in 0..manifest.chunk_count {
         let idx = idx_u32 as usize;
         let chunk_ref = &manifest.chunks[idx];
         let chunk = &chunks[idx];
-        let expected_final = idx_u32 == manifest.chunk_count - 1;
-
-        if chunk_ref.index != idx_u32
-            || chunk.index != idx_u32
-            || chunk.file_id != manifest.file_id
-            || chunk.is_final != expected_final
-        {
-            return Err(VaultError::FileDecryptFailed);
-        }
 
         let ciphertext = BASE64
             .decode(&chunk.ciphertext_b64)

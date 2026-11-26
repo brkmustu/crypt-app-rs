@@ -20,14 +20,18 @@ use shared_protocol::{
 };
 use tracing::{error, info, warn};
 use vault_core::{
-    DevicePublicIdentity, EncryptedFileChunk, VAULT_CRYPTO_SUITE, VAULT_FORMAT_VERSION, VaultBlob,
-    DeliveryAck, TransferEnvelope, TransferMode, sha256_hex, verify_delivery_ack,
-    verify_transfer_envelope_signature,
+    DeliveryAck, DevicePublicIdentity, EncryptedFileChunk, MAX_KEY_SLOTS, TransferEnvelope,
+    TransferMode, VAULT_CRYPTO_SUITE, VAULT_FORMAT_VERSION, VaultBlob, sha256_hex,
+    verify_delivery_ack, verify_transfer_envelope_signature,
 };
 use ws::{DeviceWsManager, OriginAllowlist, websocket};
 use zeroize::Zeroizing;
 
 const MAX_TRANSFER_TTL_SECS: i64 = 7 * 86_400;
+const MAX_VAULTS_PER_USER: i64 = 500;
+const MAX_CHUNKS_PER_USER: i64 = 5000;
+const MAX_PENDING_TRANSFERS_PER_USER: i64 = 200;
+const SWEEPER_INTERVAL_SECS: u64 = 60;
 
 struct AppState {
     db: DbStore,
@@ -282,6 +286,29 @@ async fn submit_transfer(
         expires_at: envelope.expires_at,
     };
 
+    match state
+        .db
+        .count_pending_transfers_for_user(&user.user_id, now)
+        .await
+    {
+        Ok(cnt) if cnt >= MAX_PENDING_TRANSFERS_PER_USER => {
+            return err_json(
+                actix_web::http::StatusCode::TOO_MANY_REQUESTS,
+                "MAILBOX_QUOTA_EXCEEDED",
+                "Too many pending transfers for account",
+            );
+        }
+        Ok(_) => {}
+        Err(err) => {
+            error!("ScramDB count_pending_transfers failed: {err}");
+            return err_json(
+                actix_web::http::StatusCode::SERVICE_UNAVAILABLE,
+                "DB_UNAVAILABLE",
+                "Database unavailable",
+            );
+        }
+    }
+
     match state.db.enqueue_transfer(&rec, now).await {
         Ok(()) => {}
         Err(DbError::Conflict(msg)) => {
@@ -310,8 +337,8 @@ async fn submit_transfer(
         envelope_sha256,
         expires_at: envelope.expires_at,
     };
-    if let Err(resp) = publish_iggy_event(&state.transfers_producer, &event).await {
-        return *resp;
+    if let Err(err) = publish_iggy_event(&state.transfers_producer, &event).await {
+        warn!(transfer_id = %rec.transfer_id, "Transfer persisted in ScramDB; real-time Iggy push degraded: {:?}", err.status());
     }
 
     info!(transfer_id = %rec.transfer_id, "Queued Zero-Knowledge device transfer");
@@ -427,12 +454,20 @@ async fn ack_transfer(
     }
 
     let caller_rec = match state.db.get_device(&caller_device_id).await {
-        Ok(Some(rec)) if rec.user_id == user.user_id => rec,
-        _ => {
+        Ok(Some(rec)) if rec.user_id == user.user_id && rec.status == DeviceStatus::Trusted => rec,
+        Ok(_) => {
             return err_json(
                 actix_web::http::StatusCode::UNAUTHORIZED,
                 "DEVICE_UNTRUSTED",
-                "Device record unavailable",
+                "Device record unavailable or revoked",
+            );
+        }
+        Err(err) => {
+            error!("ScramDB get caller device failed on ack: {err}");
+            return err_json(
+                actix_web::http::StatusCode::SERVICE_UNAVAILABLE,
+                "DB_UNAVAILABLE",
+                "Database unavailable",
             );
         }
     };
@@ -523,10 +558,12 @@ async fn upsert_vault(
     let vault = payload.vault;
 
     if vault_id.trim().is_empty()
+        || vault_id.len() > 128
         || vault.vault_id != vault_id
         || vault.version != VAULT_FORMAT_VERSION
         || vault.suite != VAULT_CRYPTO_SUITE
         || vault.key_slots.is_empty()
+        || vault.key_slots.len() > MAX_KEY_SLOTS
         || vault.revision == 0
     {
         return err_json(
@@ -556,6 +593,27 @@ async fn upsert_vault(
             "VAULT_TOO_LARGE",
             "Encrypted VaultBlob exceeds size limit",
         );
+    }
+
+    if payload.expected_revision.is_none() {
+        match state.db.count_user_vaults(&user.user_id).await {
+            Ok(cnt) if cnt >= MAX_VAULTS_PER_USER => {
+                return err_json(
+                    actix_web::http::StatusCode::TOO_MANY_REQUESTS,
+                    "VAULT_QUOTA_EXCEEDED",
+                    "Maximum encrypted vaults per user reached",
+                );
+            }
+            Ok(_) => {}
+            Err(err) => {
+                error!("ScramDB count_user_vaults failed: {err}");
+                return err_json(
+                    actix_web::http::StatusCode::SERVICE_UNAVAILABLE,
+                    "DB_UNAVAILABLE",
+                    "Database unavailable",
+                );
+            }
+        }
     }
 
     let now = chrono::Utc::now().timestamp();
@@ -610,8 +668,8 @@ async fn upsert_vault(
         updated_at: saved.updated_at,
         deleted: false,
     };
-    if let Err(resp) = publish_iggy_event(&state.sync_producer, &sync_event).await {
-        return *resp;
+    if let Err(err) = publish_iggy_event(&state.sync_producer, &sync_event).await {
+        warn!(vault_id = %saved.vault_id, "Vault persisted in ScramDB; real-time Iggy push degraded: {:?}", err.status());
     }
 
     HttpResponse::Ok().json(serde_json::json!({
@@ -735,8 +793,8 @@ async fn delete_vault(
                 updated_at: now,
                 deleted: true,
             };
-            if let Err(resp) = publish_iggy_event(&state.sync_producer, &sync_event).await {
-                return *resp;
+            if let Err(err) = publish_iggy_event(&state.sync_producer, &sync_event).await {
+                warn!(vault_id = %vault_id, "Vault soft-deleted in ScramDB; real-time Iggy push degraded: {:?}", err.status());
             }
             HttpResponse::Ok().json(serde_json::json!({
                 "vault_id": vault_id,
@@ -774,14 +832,44 @@ async fn upload_chunk(
     let blob_id = path.into_inner();
     let payload = req.into_inner();
     if blob_id.trim().is_empty()
+        || blob_id.len() != 64
         || payload.vault_id.trim().is_empty()
+        || payload.vault_id.len() > 128
         || payload.chunk.file_id.trim().is_empty()
+        || payload.chunk.file_id.len() > 128
     {
         return err_json(
             actix_web::http::StatusCode::BAD_REQUEST,
             "INVALID_CHUNK",
-            "Missing blob_id, vault_id, or file_id",
+            "Invalid blob_id, vault_id, or file_id",
         );
+    }
+    let max_b64_len = (MAX_ENCRYPTED_CHUNK_BYTES / 3).saturating_mul(4) + 16;
+    if payload.chunk.ciphertext_b64.len() > max_b64_len {
+        return err_json(
+            actix_web::http::StatusCode::PAYLOAD_TOO_LARGE,
+            "CHUNK_TOO_LARGE",
+            "Encrypted chunk ciphertext exceeds size limit",
+        );
+    }
+
+    match state.db.count_user_chunks(&user.user_id).await {
+        Ok(cnt) if cnt >= MAX_CHUNKS_PER_USER => {
+            return err_json(
+                actix_web::http::StatusCode::TOO_MANY_REQUESTS,
+                "CHUNK_QUOTA_EXCEEDED",
+                "Maximum encrypted chunks per user reached",
+            );
+        }
+        Ok(_) => {}
+        Err(err) => {
+            error!("ScramDB count_user_chunks failed: {err}");
+            return err_json(
+                actix_web::http::StatusCode::SERVICE_UNAVAILABLE,
+                "DB_UNAVAILABLE",
+                "Database unavailable",
+            );
+        }
     }
 
     let Ok(ct_bytes) = BASE64.decode(&payload.chunk.ciphertext_b64) else {
@@ -1104,9 +1192,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let origins_data = web::Data::new(origins);
     let db_data = web::Data::new(db.clone());
     let app_state = web::Data::new(AppState {
-        db,
+        db: db.clone(),
         transfers_producer,
         sync_producer,
+    });
+
+    let sweeper_db = db;
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(SWEEPER_INTERVAL_SECS));
+        loop {
+            interval.tick().await;
+            let now = chrono::Utc::now().timestamp();
+            if let Err(err) = sweeper_db.prune_expired_transfers(now).await {
+                warn!("Periodic expired transfer cleanup failed: {err}");
+            }
+        }
     });
 
     let bind_addr = env::var("VAULT_RELAY_BIND")

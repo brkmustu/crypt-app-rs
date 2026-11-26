@@ -82,53 +82,88 @@ impl FileKeystoreProvider {
     }
 }
 
+fn read_existing_master_key(path: &Path) -> Result<MasterWrapKey, MobileStoreError> {
+    let mut buf = Zeroizing::new(Vec::new());
+    OpenOptions::new()
+        .read(true)
+        .open(path)?
+        .read_to_end(&mut buf)?;
+    let arr: [u8; 32] = buf
+        .as_slice()
+        .try_into()
+        .map_err(|_| MobileStoreError::InvalidInput("Corrupt keystore key length".into()))?;
+    Ok(MasterWrapKey::from_bytes(arr))
+}
+
+fn write_new_key_file(path: &Path, key: &MasterWrapKey) -> std::io::Result<()> {
+    #[cfg(unix)]
+    let mut opts = {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut o = OpenOptions::new();
+        o.mode(0o600);
+        o
+    };
+    #[cfg(not(unix))]
+    let mut opts = OpenOptions::new();
+
+    let mut file = opts.write(true).create_new(true).open(path)?;
+    file.write_all(key.as_bytes())?;
+    file.sync_all()
+}
+
 impl KeystoreProvider for FileKeystoreProvider {
     fn load_or_create_master_key(&self) -> Result<MasterWrapKey, MobileStoreError> {
         if self.key_path.exists() {
-            let mut buf = Zeroizing::new(Vec::new());
-            OpenOptions::new()
-                .read(true)
-                .open(&self.key_path)?
-                .read_to_end(&mut buf)?;
-            let arr: [u8; 32] = buf
-                .as_slice()
-                .try_into()
-                .map_err(|_| MobileStoreError::InvalidInput("Corrupt keystore key length".into()))?;
-            return Ok(MasterWrapKey::from_bytes(arr));
+            return read_existing_master_key(&self.key_path);
         }
 
         if let Some(parent) = self.key_path.parent() {
-            std::fs::create_dir_all(parent)?;
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+                }
+            }
         }
 
         let key = MasterWrapKey::generate()?;
-        #[cfg(unix)]
-        let mut opts = {
-            use std::os::unix::fs::OpenOptionsExt;
-            let mut o = OpenOptions::new();
-            o.mode(0o600);
-            o
-        };
-        #[cfg(not(unix))]
-        let mut opts = OpenOptions::new();
+        let mut rnd = [0u8; 8];
+        getrandom::fill(&mut rnd).map_err(|_| MobileStoreError::Crypto)?;
+        let mut hex = String::with_capacity(16);
+        for b in rnd {
+            hex.push_str(&format!("{b:02x}"));
+        }
+        let file_name = self
+            .key_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("keystore.key");
+        let tmp_path = self.key_path.with_file_name(format!(".{file_name}.{hex}.tmp"));
 
-        match opts.write(true).create_new(true).open(&self.key_path) {
-            Ok(mut file) => {
-                file.write_all(key.as_bytes())?;
-                file.sync_all()?;
-                Ok(key)
-            }
+        write_new_key_file(&tmp_path, &key)?;
+        let link_res = std::fs::hard_link(&tmp_path, &self.key_path);
+        let _ = std::fs::remove_file(&tmp_path);
+
+        match link_res {
+            Ok(()) => Ok(key),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                // Lost creation race; read existing key.
-                let mut buf = Zeroizing::new(Vec::new());
-                OpenOptions::new()
-                    .read(true)
-                    .open(&self.key_path)?
-                    .read_to_end(&mut buf)?;
-                let arr: [u8; 32] = buf.as_slice().try_into().map_err(|_| {
-                    MobileStoreError::InvalidInput("Corrupt keystore key length".into())
-                })?;
-                Ok(MasterWrapKey::from_bytes(arr))
+                read_existing_master_key(&self.key_path)
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::Unsupported
+                ) =>
+            {
+                match write_new_key_file(&self.key_path, &key) {
+                    Ok(()) => Ok(key),
+                    Err(e2) if e2.kind() == std::io::ErrorKind::AlreadyExists => {
+                        read_existing_master_key(&self.key_path)
+                    }
+                    Err(e2) => Err(MobileStoreError::Io(e2)),
+                }
             }
             Err(e) => Err(MobileStoreError::Io(e)),
         }
@@ -196,12 +231,16 @@ impl OutboxKind {
     }
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct StoredDeviceRecord {
+    #[zeroize(skip)]
     pub user_id: String,
+    #[zeroize(skip)]
     pub device_id: String,
     pub secret_json: String,
+    #[zeroize(skip)]
     pub public_identity: DevicePublicIdentity,
+    #[zeroize(skip)]
     pub updated_at: i64,
 }
 
@@ -286,14 +325,11 @@ impl MobileStore {
             .filename(db_path)
             .create_if_missing(true)
             .journal_mode(SqliteJournalMode::Wal)
-            .foreign_keys(true);
+            .foreign_keys(true)
+            .pragma("secure_delete", "ON");
         let pool = SqlitePoolOptions::new()
             .max_connections(4)
             .connect_with(opts)
-            .await?;
-
-        sqlx::query("PRAGMA secure_delete = ON;")
-            .execute(&pool)
             .await?;
 
         let store = Self { pool, master_key };
@@ -327,15 +363,16 @@ impl MobileStore {
                 updated_at INTEGER NOT NULL
             )",
             "CREATE TABLE IF NOT EXISTS local_vaults (
-                vault_id TEXT PRIMARY KEY,
                 user_id TEXT NOT NULL,
+                vault_id TEXT NOT NULL,
                 parent_vault_id TEXT,
                 revision INTEGER NOT NULL,
                 vault_blob_json TEXT NOT NULL,
                 updated_by_device_id TEXT NOT NULL,
                 updated_at INTEGER NOT NULL,
                 deleted_at INTEGER,
-                sync_state TEXT NOT NULL CHECK (sync_state IN ('synced', 'dirty'))
+                sync_state TEXT NOT NULL CHECK (sync_state IN ('synced', 'dirty')),
+                PRIMARY KEY (user_id, vault_id)
             )",
             "CREATE INDEX IF NOT EXISTS idx_local_vaults_user_updated
                 ON local_vaults(user_id, updated_at)",
@@ -353,15 +390,16 @@ impl MobileStore {
             "CREATE INDEX IF NOT EXISTS idx_local_chunks_unsynced
                 ON local_chunks(user_id, synced)",
             "CREATE TABLE IF NOT EXISTS trusted_devices (
-                device_id TEXT PRIMARY KEY,
                 user_id TEXT NOT NULL,
+                device_id TEXT NOT NULL,
                 device_name TEXT NOT NULL,
                 platform TEXT NOT NULL,
                 status TEXT NOT NULL,
                 public_identity_json TEXT NOT NULL,
                 trust_cert_json TEXT,
                 sas_code TEXT NOT NULL,
-                updated_at INTEGER NOT NULL
+                updated_at INTEGER NOT NULL,
+                PRIMARY KEY (user_id, device_id)
             )",
             "CREATE TABLE IF NOT EXISTS pending_outbox (
                 op_id TEXT PRIMARY KEY,
@@ -376,10 +414,13 @@ impl MobileStore {
             "CREATE INDEX IF NOT EXISTS idx_pending_outbox_user_created
                 ON pending_outbox(user_id, created_at)",
             "CREATE TABLE IF NOT EXISTS seen_transfer_ids (
-                transfer_id TEXT PRIMARY KEY,
                 user_id TEXT NOT NULL,
-                expires_at INTEGER NOT NULL
+                transfer_id TEXT NOT NULL,
+                expires_at INTEGER NOT NULL,
+                PRIMARY KEY (user_id, transfer_id)
             )",
+            "CREATE INDEX IF NOT EXISTS idx_seen_transfer_ids_user_exp
+                ON seen_transfer_ids(user_id, expires_at)",
         ];
 
         for stmt in statements {
@@ -388,13 +429,16 @@ impl MobileStore {
         Ok(())
     }
 
-    fn build_aad(purpose: &str, user_id: &str) -> Vec<u8> {
-        let mut aad = Vec::with_capacity(WRAP_AAD_DOMAIN.len() + purpose.len() + user_id.len() + 2);
+    fn build_aad(purpose: &str, user_id: &str, extra: &[u8]) -> Vec<u8> {
+        let mut aad =
+            Vec::with_capacity(WRAP_AAD_DOMAIN.len() + purpose.len() + user_id.len() + extra.len() + 8);
         aad.extend_from_slice(WRAP_AAD_DOMAIN);
-        aad.push(b':');
+        aad.extend_from_slice(&(purpose.len() as u32).to_be_bytes());
         aad.extend_from_slice(purpose.as_bytes());
-        aad.push(b':');
+        aad.extend_from_slice(&(user_id.len() as u32).to_be_bytes());
         aad.extend_from_slice(user_id.as_bytes());
+        aad.extend_from_slice(&(extra.len() as u32).to_be_bytes());
+        aad.extend_from_slice(extra);
         aad
     }
 
@@ -402,6 +446,7 @@ impl MobileStore {
         &self,
         purpose: &str,
         user_id: &str,
+        extra_aad: &[u8],
         plaintext: &[u8],
     ) -> Result<Vec<u8>, MobileStoreError> {
         let mut nonce = [0u8; NONCE_LEN];
@@ -409,7 +454,7 @@ impl MobileStore {
 
         let key = AesKey::<Aes256GcmSiv>::from(*self.master_key.as_bytes());
         let cipher = Aes256GcmSiv::new(&key);
-        let aad = Self::build_aad(purpose, user_id);
+        let aad = Self::build_aad(purpose, user_id, extra_aad);
         let ct = cipher
             .encrypt(
                 &AesNonce::from(nonce),
@@ -430,6 +475,7 @@ impl MobileStore {
         &self,
         purpose: &str,
         user_id: &str,
+        extra_aad: &[u8],
         blob: &[u8],
     ) -> Result<Zeroizing<Vec<u8>>, MobileStoreError> {
         if blob.len() <= NONCE_LEN {
@@ -442,7 +488,7 @@ impl MobileStore {
 
         let key = AesKey::<Aes256GcmSiv>::from(*self.master_key.as_bytes());
         let cipher = Aes256GcmSiv::new(&key);
-        let aad = Self::build_aad(purpose, user_id);
+        let aad = Self::build_aad(purpose, user_id, extra_aad);
         let plain = cipher
             .decrypt(
                 &AesNonce::from(nonce),
@@ -468,7 +514,12 @@ impl MobileStore {
         }
 
         let public_json = serde_json::to_string(public_identity)?;
-        let encrypted_secret = self.wrap_secret("device-secret", user_id, secret_json.as_bytes())?;
+        let encrypted_secret = self.wrap_secret(
+            "device-secret",
+            user_id,
+            public_json.as_bytes(),
+            secret_json.as_bytes(),
+        )?;
 
         sqlx::query(
             "INSERT INTO local_device_identities
@@ -513,15 +564,19 @@ impl MobileStore {
         let encrypted_blob: Vec<u8> = row.try_get("encrypted_secret_blob")?;
         let updated_at: i64 = row.try_get("updated_at")?;
 
-        let plain = self.unwrap_secret("device-secret", user_id, &encrypted_blob)?;
-        let secret_json = String::from_utf8(plain.to_vec())
+        let plain =
+            self.unwrap_secret("device-secret", user_id, public_json.as_bytes(), &encrypted_blob)?;
+        let secret_str = std::str::from_utf8(plain.as_slice())
             .map_err(|_| MobileStoreError::InvalidInput("Non-UTF8 device secret".into()))?;
         let public_identity: DevicePublicIdentity = serde_json::from_str(&public_json)?;
+        if public_identity.device_id != device_id {
+            return Err(MobileStoreError::Crypto);
+        }
 
         Ok(Some(StoredDeviceRecord {
             user_id: user_id.to_string(),
             device_id,
-            secret_json,
+            secret_json: secret_str.to_owned(),
             public_identity,
             updated_at,
         }))
@@ -533,9 +588,12 @@ impl MobileStore {
         access_token: Option<&str>,
     ) -> Result<(), MobileStoreError> {
         let encrypted_token = match access_token {
-            Some(tok) if !tok.trim().is_empty() => {
-                Some(self.wrap_secret("access-token", user_id, tok.as_bytes())?)
-            }
+            Some(tok) if !tok.trim().is_empty() => Some(self.wrap_secret(
+                "access-token",
+                user_id,
+                b"",
+                tok.as_bytes(),
+            )?),
             _ => None,
         };
 
@@ -579,10 +637,10 @@ impl MobileStore {
             return Ok(None);
         };
 
-        let plain = self.unwrap_secret("access-token", user_id, &blob)?;
-        let token = String::from_utf8(plain.to_vec())
+        let plain = self.unwrap_secret("access-token", user_id, b"", &blob)?;
+        let token = std::str::from_utf8(plain.as_slice())
             .map_err(|_| MobileStoreError::InvalidInput("Non-UTF8 access token".into()))?;
-        Ok(Some(token))
+        Ok(Some(token.to_owned()))
     }
 
     pub async fn clear_device_identity(&self, user_id: &str) -> Result<(), MobileStoreError> {
@@ -612,8 +670,7 @@ impl MobileStore {
             "INSERT INTO local_vaults
                 (vault_id, user_id, parent_vault_id, revision, vault_blob_json, updated_by_device_id, updated_at, deleted_at, sync_state)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-             ON CONFLICT(vault_id) DO UPDATE SET
-                user_id = excluded.user_id,
+             ON CONFLICT(user_id, vault_id) DO UPDATE SET
                 parent_vault_id = excluded.parent_vault_id,
                 revision = excluded.revision,
                 vault_blob_json = excluded.vault_blob_json,
@@ -995,23 +1052,29 @@ impl MobileStore {
         expires_at: i64,
         now: i64,
     ) -> Result<bool, MobileStoreError> {
+        if user_id.trim().is_empty() || transfer_id.trim().is_empty() {
+            return Err(MobileStoreError::InvalidInput(
+                "user_id and transfer_id are required".into(),
+            ));
+        }
         if expires_at <= now {
             return Err(MobileStoreError::InvalidInput(
                 "Transfer already expired".into(),
             ));
         }
         let mut tx = self.pool.begin().await?;
-        sqlx::query("DELETE FROM seen_transfer_ids WHERE expires_at <= ?1")
+        sqlx::query("DELETE FROM seen_transfer_ids WHERE user_id = ?1 AND expires_at <= ?2")
+            .bind(user_id)
             .bind(now)
             .execute(&mut *tx)
             .await?;
 
         let res = sqlx::query(
-            "INSERT OR IGNORE INTO seen_transfer_ids (transfer_id, user_id, expires_at)
+            "INSERT OR IGNORE INTO seen_transfer_ids (user_id, transfer_id, expires_at)
              VALUES (?1, ?2, ?3)",
         )
-        .bind(transfer_id)
         .bind(user_id)
+        .bind(transfer_id)
         .bind(expires_at)
         .execute(&mut *tx)
         .await?;
@@ -1284,8 +1347,10 @@ mod tests {
             .await
             .unwrap();
 
+        // Replay isolation: alice's transfer_id does not block bob, and expiry is user-scoped
         assert!(store.record_seen_transfer("alice", "tr-1", 500, 100).await.unwrap());
         assert!(!store.record_seen_transfer("alice", "tr-1", 500, 200).await.unwrap());
+        assert!(store.record_seen_transfer("bob", "tr-1", 500, 200).await.unwrap());
         // After expiry, same ID can be cleaned/accepted again
         assert!(store.record_seen_transfer("alice", "tr-1", 900, 500).await.unwrap());
 

@@ -76,7 +76,6 @@ export async function login(username, password, opts = {}) {
       body: JSON.stringify({
         username,
         password,
-        ...(opts.deviceId ? { device_id: opts.deviceId } : {}),
         ...(includeToken ? { include_token: true } : {})
       })
     },
@@ -89,16 +88,17 @@ export async function login(username, password, opts = {}) {
 }
 
 export async function logout(userId = null) {
-  const response = await fetch(`${getApiBase()}/api/auth/logout`, {
-    method: 'POST',
-    credentials: 'include',
-    headers: buildAuthHeaders()
-  });
-
-  await setBearerToken('', userId);
-
-  if (!response.ok && response.status !== 401) {
-    throw new Error(await parseError(response, 'Çıkış yapılamadı'));
+  try {
+    const response = await fetch(`${getApiBase()}/api/auth/logout`, {
+      method: 'POST',
+      credentials: 'include',
+      headers: buildAuthHeaders()
+    });
+    if (!response.ok && response.status !== 401) {
+      throw new Error(await parseError(response, 'Çıkış yapılamadı'));
+    }
+  } finally {
+    await setBearerToken('', userId);
   }
 }
 

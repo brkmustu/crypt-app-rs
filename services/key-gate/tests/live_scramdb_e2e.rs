@@ -129,6 +129,7 @@ async fn live_scramdb_device_trust_and_pop_e2e() {
     .to_string();
     let login_resp = http_call(&key_gate_addr, "POST", "/login", &[], Some(&login_body)).await;
     assert_eq!(login_resp.status, 200, "login failed: {}", login_resp.body);
+    assert_eq!(login_resp.header("Cache-Control"), Some("no-store"));
     let pw_cookie = extract_cookie(&login_resp, "crypt_session");
     let pw_token = login_resp.json()["access_token"].as_str().unwrap().to_string();
     let pw_auth = format!("Bearer {pw_token}");
@@ -143,6 +144,16 @@ async fn live_scramdb_device_trust_and_pop_e2e() {
     .await;
     assert_eq!(verify_pw.status, 204);
     assert_eq!(verify_pw.header("X-Auth-Sub"), Some(username.as_str()));
+    // Deviceless password JWT must be blocked (403) when targeting /api/vault/ or /ws/vault/
+    let verify_pw_vault = http_call(
+        &validator_addr,
+        "GET",
+        "/verify",
+        &[("Authorization", &pw_auth), ("X-Original-URI", "/api/vault/vaults")],
+        None,
+    )
+    .await;
+    assert_eq!(verify_pw_vault.status, 403);
     assert!(!pw_cookie.is_empty());
     println!("PASS 2: Password login against ScramDB users and jwt-validator 204 verified");
 
@@ -310,8 +321,32 @@ async fn live_scramdb_device_trust_and_pop_e2e() {
     )
     .await;
     assert_eq!(ver_b_resp.status, 200);
+    assert_eq!(ver_b_resp.header("Cache-Control"), Some("no-store"));
     let dev_b_token = ver_b_resp.json()["access_token"].as_str().unwrap().to_string();
     let dev_b_auth = format!("Bearer {dev_b_token}");
+
+    // Security regression (CRITICAL #2): password-only /login with victim device_id must NOT bind device_id
+    let spoof_login_body = json!({
+        "username": username,
+        "password": password,
+        "device_id": dev_b.device_id,
+        "include_token": true,
+    })
+    .to_string();
+    let spoof_login = http_call(&key_gate_addr, "POST", "/login", &[], Some(&spoof_login_body)).await;
+    assert_eq!(spoof_login.status, 200);
+    assert!(spoof_login.json()["device_id"].is_null());
+
+    // Security regression (CRITICAL #1a): deviceless password session cannot revoke a device (403)
+    let pw_revoke = http_call(
+        &key_gate_addr,
+        "POST",
+        &format!("/devices/{}/revoke", dev_b.device_id),
+        &[("Authorization", &pw_auth)],
+        Some("{}"),
+    )
+    .await;
+    assert_eq!(pw_revoke.status, 403);
 
     let jv_b = http_call(
         &validator_addr,
@@ -378,6 +413,37 @@ async fn live_scramdb_device_trust_and_pop_e2e() {
     )
     .await;
     assert_eq!(me_a_after_logout.status, 401);
-    println!("PASS 9: ScramDB jti revocation on /logout immediately rejected (401)");
+
+    // Security regression (CRITICAL #1b): re-TOFU after revoking devices stays Pending, never Trusted
+    let pw_relogin = http_call(
+        &key_gate_addr,
+        "POST",
+        "/login",
+        &[],
+        Some(&json!({ "username": username, "password": password, "include_token": true }).to_string()),
+    )
+    .await;
+    let pw_reauth = format!("Bearer {}", pw_relogin.json()["access_token"].as_str().unwrap());
+    let dev_c = DeviceIdentity::generate();
+    let self_cert_c = dev_c
+        .issue_trust_cert(&username, &dev_c.public_identity(), now + 2, 86_400)
+        .unwrap();
+    let reg_c = http_call(
+        &key_gate_addr,
+        "POST",
+        "/devices/register",
+        &[("Authorization", &pw_reauth)],
+        Some(&json!({
+            "device_name": "Rogue Self-TOFU",
+            "platform": "web",
+            "public_identity": dev_c.public_identity(),
+            "self_trust_cert": self_cert_c,
+        }).to_string()),
+    )
+    .await;
+    assert_eq!(reg_c.status, 201);
+    assert_eq!(reg_c.json()["status"].as_str(), Some("pending"));
+
+    println!("PASS 9: ScramDB jti revocation & re-TOFU lockout verified");
     println!("ALL 9 LIVE SCRAMDB + DEVICE TRUST + POP AUTH CHECKS PASSED!");
 }

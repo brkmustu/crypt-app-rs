@@ -317,8 +317,9 @@ impl CryptService {
         context: &str,
     ) -> Result<Zeroizing<String>, CryptError> {
         let bytes = self.decrypt(envelope, user_id, context)?;
-        let s = String::from_utf8(bytes.to_vec()).map_err(|_| CryptError::DecryptionFailed)?;
-        Ok(Zeroizing::new(s))
+        let s = std::str::from_utf8(bytes.as_slice())
+            .map_err(|_| CryptError::DecryptionFailed)?;
+        Ok(Zeroizing::new(s.to_owned()))
     }
 }
 
