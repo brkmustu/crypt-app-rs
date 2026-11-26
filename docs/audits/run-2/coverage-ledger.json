@@ -1,0 +1,144 @@
+[
+  {
+    "coverage_id": "backend%2Fsrc%2Fcrypt.rs::backend%2Fsrc%2Fkeystore.rs::run-2",
+    "surface": "ML-KEM-1024 + X25519 + HKDF-SHA-512 + cascaded AEAD core and KeyStore",
+    "boundary": "Hybrid KEM, AAD canonicalization, panic-free length validation, error oracle uniformity, keystore persistence",
+    "prior_status": "confirmed (run-1)",
+    "status": "covered",
+    "reviewed_paths": [
+      "backend/src/lib.rs",
+      "backend/src/crypt.rs",
+      "backend/src/keystore.rs"
+    ],
+    "local_checks": [
+      {
+        "invariant": "All decryption failures return uniform CryptError::DecryptionFailed without panicking on invalid lengths",
+        "method": "source+test",
+        "result": "PASS: backend unit tests (4/4) pass under cargo test --workspace --locked --offline; TryInto fixed-length checks replace Nonce::from_slice."
+      },
+      {
+        "invariant": "KeyStore persistence and metadata loading follow least privilege and safe temp-file creation",
+        "method": "source",
+        "result": "PARTIAL: Key rotation and Zeroizing verified; flagged predictable .json.tmp / truncate(true) and load_metadata_from_file decoding secret keys."
+      }
+    ],
+    "result_fingerprints": [
+      "backend/keystore-metadata-reads-private-keys",
+      "backend/keystore-predictable-tmp-and-windows-acl",
+      "backend/crypt-aad-u32-length-prefix-truncation"
+    ]
+  },
+  {
+    "coverage_id": "crates%2Fshared-auth::services%2Fkey-gate::services%2Fjwt-validator::services%2Fcrypt-gate::run-2",
+    "surface": "Ed25519 JWT authentication, Argon2id login/logout, and crypto HTTP API",
+    "boundary": "Fail-closed key/user loading, Argon2id spawn_blocking DoS resistance, cookie/CSRF flags, stateless JWT revocation",
+    "prior_status": "confirmed (run-1)",
+    "status": "covered",
+    "reviewed_paths": [
+      "crates/shared-auth/src/lib.rs",
+      "crates/shared-protocol/src/lib.rs",
+      "services/key-gate/src/main.rs",
+      "services/jwt-validator/src/main.rs",
+      "services/crypt-gate/src/main.rs",
+      "services/crypt-gate/src/middleware.rs"
+    ],
+    "local_checks": [
+      {
+        "invariant": "Hardcoded credentials and JWT secret fallbacks are removed and /encrypt /decrypt require valid EdDSA JWTs",
+        "method": "source+test",
+        "result": "PASS: shared-auth tests (3/3) verify EdDSA issuance/verification and HS256 rejection; all endpoints enforce AuthenticatedUser."
+      },
+      {
+        "invariant": "Login CPU/memory work is bounded, logout revokes sessions and resists CSRF, and header parsing is panic-free",
+        "method": "source",
+        "result": "GAPS FOUND: unbounded Argon2 spawn_blocking on /login, stateless JWT valid past /logout, /logout lacks CSRF origin check, extract_token_from_headers UTF-8 byte slice."
+      }
+    ],
+    "result_fingerprints": [
+      "key-gate.login.unbounded-argon2-spawn-blocking-dos",
+      "shared-auth.jwt.no-server-side-revocation-on-logout",
+      "key-gate.logout.cross-site-forced-logout-csrf",
+      "shared-auth.headers.utf8-slice-panic"
+    ]
+  },
+  {
+    "coverage_id": "services%2Fcrypt-processor::apache-iggy::run-2",
+    "surface": "WebSocket gateway (GET /ws) and Apache Iggy producer/consumer messaging",
+    "boundary": "Session isolation, connection slot lifecycle, Origin allowlist, Iggy transport/ACLs/partitions, consumer resilience",
+    "prior_status": "confirmed (run-1)",
+    "status": "covered",
+    "reviewed_paths": [
+      "services/crypt-processor/src/ws.rs",
+      "services/crypt-processor/src/main.rs",
+      "services/crypt-processor/src/error.rs",
+      "services/crypt-gate/src/main.rs",
+      "docker-compose.yml",
+      ".env.example"
+    ],
+    "local_checks": [
+      {
+        "invariant": "WS connections require JWT + Origin, isolate messages per (user_id, session_id), bound channels, and never log plaintext",
+        "method": "source+test",
+        "result": "PASS with gap: crypt-processor WS tests (3/3) verify session isolation, cap enforcement, and Origin matching; however register() precedes actix_ws::handle() leaking slots on failed upgrades, and loop lacks Pong/send timeouts."
+      },
+      {
+        "invariant": "Apache Iggy broker credentials, transport encryption, topic partitioning, and consumer error loops are safe in deployment",
+        "method": "source",
+        "result": "NEEDS_VALIDATION: plaintext iggy+tcp:// and default iggy:iggy in dev configs, unsigned CryptJobMessage, partition [0] vs balanced(), consumer Err loop."
+      }
+    ],
+    "result_fingerprints": [
+      "crypt-processor/ws-failed-upgrade-slot-leak",
+      "crypt-processor/ws-missing-pong-and-send-timeouts",
+      "iggy-messaging/plaintext-tcp-default-creds-and-unsigned-jobs",
+      "crypt-processor/iggy-consumer-err-spin-and-offset-semantics",
+      "iggy-messaging/multi-partition-producer-consumer-mismatch"
+    ]
+  },
+  {
+    "coverage_id": "nginx%2Fnginx.conf::frontend::dev-start.sh::Cargo.toml::run-2",
+    "surface": "Nginx reverse proxy, SvelteKit SPA, dev-start.sh, and workspace supply chain",
+    "boundary": "Header inheritance, CSP, WS reconnect behavior, PID/Nginx script handling, lockfile enforcement",
+    "prior_status": "deferred+needs_validation (run-1)",
+    "status": "covered",
+    "reviewed_paths": [
+      "nginx/nginx.conf",
+      "frontend/package.json",
+      "frontend/svelte.config.js",
+      "frontend/vite.config.js",
+      "frontend/pnpm-workspace.yaml",
+      "frontend/src/app.html",
+      "frontend/src/lib/config.js",
+      "frontend/src/lib/api.js",
+      "frontend/src/lib/ws.js",
+      "frontend/src/routes/+layout.svelte",
+      "frontend/src/routes/+page.svelte",
+      "frontend/src/routes/login/+page.svelte",
+      "dev-start.sh",
+      "Cargo.toml",
+      "Cargo.lock",
+      ".gitignore"
+    ],
+    "local_checks": [
+      {
+        "invariant": "Lockfiles are committed and enforced, and SvelteKit avoids DOM XSS and JS token storage",
+        "method": "source+build",
+        "result": "PASS: Cargo.lock + pnpm-lock.yaml committed, --locked / --frozen-lockfile used, frontend Vite build succeeds."
+      },
+      {
+        "invariant": "Nginx propagates all security headers on every proxied route and TLS/CSP/scripts are hardened",
+        "method": "source",
+        "result": "GAPS FOUND: location-level add_header in /api/auth/ and /api/crypt/ drops server-level security headers; CSP allows 'unsafe-inline'; WS retries on HTTP 401/403 (code 1006); dev-start.sh sudo nginx lacks cleanup."
+      }
+    ],
+    "result_fingerprints": [
+      "nginx/nginx.conf::add-header-inheritance-drops-security-headers",
+      "nginx/nginx.conf::csp-unsafe-inline-scripts",
+      "frontend/ws-1006-auth-retry-loop",
+      "dev-start.sh::sudo-nginx-cleanup-and-pid-validation",
+      "repo/.gitignore-missing-frontend-env",
+      "nginx-and-cookies/cleartext-http-dev-defaults",
+      "nginx/nginx.conf::auth-request-blocks-options-preflight"
+    ]
+  }
+]

@@ -13,7 +13,10 @@ Bu doküman, `crypt-app-rs` projesinin mimari modernizasyon, kriptografik güçl
 - [x] **Adım 4:** Mesajlaşma altyapısı **RabbitMQ (`lapin`) → Apache Iggy (`iggy` 0.12)** geçişi ve `crypt-processor` sertleştirmesi tamamlandı (oturum/kullanıcı-bazlı hedefli WebSocket teslimatı, sınırlı `mpsc::channel(64)`, `spawn_blocking` kripto ayrımı, paniksiz uzunluk doğrulama, consumer task süpervizyonu, sıfır-plaintext `tracing` loglaması).
 - [x] **Adım 5:** Frontend (**SvelteKit 2 + Svelte 5 + Tailwind CSS v4**), `nginx/nginx.conf` (sıkı `Origin`/CORS politikası, `auth_request`, `limit_req`/`limit_conn`, güvenlik başlıkları, TLS/WSS şablonu), `docker-compose.yml` (Apache Iggy), `.env.example` ve `dev-start.sh` modernizasyonu tamamlandı.
 - [x] **Adım 6:** `Cargo.toml` workspace merkezileştirmesi (`[workspace.package]`, `[workspace.dependencies]`, `[profile.release]`), kullanılmayan bağımlılıkların temizlenmesi ve deterministik `Cargo.lock` / `pnpm-lock.yaml` takibi (`.gitignore` güncellemesi) tamamlandı.
-- [ ] **Adım 7 (Sıradaki):** Dönüşüm sonrası `security-audit-skill` (`run-2`) doğrulama denetimi
+- [x] **Adım 7 (Tamamlandı):** Dönüşüm sonrası `run-2` doğrulama denetimi (`228f1d7` üzerinde 4 paralel denetçi ile tamamlandı; [`docs/audits/run-2/REPORT.md`](audits/run-2/REPORT.md)).
+  - `run-1` içindeki **10/10 confirmed** bulgu ve **2/2 deferred** birim tamamen kapatıldı.
+  - `run-2` ile **0 Critical / 0 High / 3 Medium / 7 Low / 1 Info** yeni sertleştirme bulgusu ve **4 `needs_validation`** dağıtım izi raporlandı.
+- [ ] **Adım 8 (Sıradaki — Opsiyonel Sertleştirme):** `run-2` raporundaki 3 Medium + Low sertleştirme bulgularının giderilmesi (`nginx` `add_header` miras düzenlemesi, `crypt-processor` `actix_ws::handle` sıralama düzeltmesi, `key-gate` `/login` Argon2id `Semaphore` sınırı ve `jti` iptali).
 
 ---
 
@@ -65,4 +68,4 @@ git pull origin master
 ```
 
 ### Bir Sonraki Oturumda Başlangıç İstemi
-> `docs/ROADMAP.md Adım 7 için security-audit-skill ile dönüşüm sonrası doğrulama denetimini (run-2) çalıştır ve docs/audits/run-2/ altında raporla.`
+> `docs/audits/run-2/REPORT.md içindeki Medium ve Low sertleştirme bulgularını (Nginx add_header snippet, WS actix_ws::handle sırası, key-gate Argon2id Semaphore ve jti iptali) uygula, testleri çalıştır ve değişiklikleri taahhüt et.`

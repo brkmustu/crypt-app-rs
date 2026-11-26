@@ -1,0 +1,238 @@
+[
+  {
+    "verdict": "confirmed",
+    "severity": "medium",
+    "fingerprint": "nginx/nginx.conf::add-header-inheritance-drops-security-headers",
+    "title": "Location-level add_header directives in /api/auth/ and /api/crypt/ drop all server-level security headers",
+    "description": "In Nginx, add_header directives from a parent server block are not inherited by child location or if blocks that define any add_header directive of their own. Because /api/auth/ and /api/crypt/ define CORS add_header directives in both their location bodies and OPTIONS if blocks, X-Frame-Options, X-Content-Type-Options, Referrer-Policy, Permissions-Policy, and Content-Security-Policy are omitted from all /api/auth/* and /api/crypt/* responses.",
+    "root_cause": "nginx/nginx.conf defines server-level security headers at lines 60-64, then defines separate CORS add_header directives inside location /api/auth/ (lines 87-98) and location /api/crypt/ (lines 119-130) without repeating or including the security headers.",
+    "trace": [
+      { "kind": "definition", "file": "nginx/nginx.conf", "line": 60, "scope": "server", "description": "Server-level security headers (X-Frame-Options through Content-Security-Policy, lines 60-64)." },
+      { "kind": "override", "file": "nginx/nginx.conf", "line": 87, "scope": "location /api/auth/", "description": "OPTIONS if block (lines 87-94) and location body (lines 96-98) declare add_header, suppressing server-level inheritance." },
+      { "kind": "override", "file": "nginx/nginx.conf", "line": 119, "scope": "location /api/crypt/", "description": "OPTIONS if block (lines 119-126) and location body (lines 128-130) declare add_header, suppressing server-level inheritance." }
+    ],
+    "remediation": "Move the five security headers into an included snippet (e.g. nginx/security_headers.conf) and include it inside server as well as every location and if block that uses add_header."
+  },
+  {
+    "verdict": "confirmed",
+    "severity": "medium",
+    "fingerprint": "crypt-processor/ws-failed-upgrade-slot-leak",
+    "title": "WebSocketManager::register runs before actix_ws::handle, leaking connection slots on failed upgrades",
+    "description": "GET /ws inserts (conn_id, tx) into WebSocketManager.sessions before calling actix_ws::handle(&req, body)?. Any request with valid Origin and JWT that fails the WebSocket handshake (such as a plain GET without Upgrade headers) returns Err early before spawning the cleanup loop, leaving closed tx entries counted against MAX_CONNS_PER_SESSION (8) and MAX_TOTAL_CONNS (1024).",
+    "root_cause": "services/crypt-processor/src/ws.rs:167 calls manager.register before actix_ws::handle at line 177, and register() (lines 53-65) counts map entries without pruning closed senders.",
+    "trace": [
+      { "kind": "entrypoint", "file": "services/crypt-processor/src/ws.rs", "line": 151, "scope": "websocket", "description": "Authenticated GET /ws passes Origin check (lines 158-165)." },
+      { "kind": "allocation", "file": "services/crypt-processor/src/ws.rs", "line": 167, "scope": "websocket", "description": "manager.register inserts conn_id into sessions." },
+      { "kind": "early_exit", "file": "services/crypt-processor/src/ws.rs", "line": 177, "scope": "websocket", "description": "actix_ws::handle(&req, body)? returns Err on invalid upgrade headers before rt::spawn/remove (lines 184-219) runs." }
+    ],
+    "remediation": "Perform actix_ws::handle(&req, body)? before manager.register(...) (or wrap registration in an RAII drop guard) and prune tx.is_closed() entries inside register()."
+  },
+  {
+    "verdict": "confirmed",
+    "severity": "medium",
+    "fingerprint": "key-gate.login.unbounded-argon2-spawn-blocking-dos",
+    "title": "Unbounded spawn_blocking Argon2id password verification allows memory/CPU exhaustion under /login flood",
+    "description": "POST /login dispatches Argon2::default().verify_password inside tokio::task::spawn_blocking for every non-empty request without an in-process concurrency semaphore, password length bound below 16 KiB, or per-account throttling. Distributed or direct login floods can saturate Tokio's blocking thread pool and consume gigabytes of Argon2id memory.",
+    "root_cause": "services/key-gate/src/main.rs:58-87 spawns blocking Argon2id verification unconditionally on every login attempt, relying solely on per-IP Nginx limit_req (10r/m).",
+    "trace": [
+      { "kind": "entrypoint", "file": "services/key-gate/src/main.rs", "line": 58, "scope": "login", "description": "POST /login accepts JSON up to 16 KiB (line 331)." },
+      { "kind": "sink", "file": "services/key-gate/src/main.rs", "line": 79, "scope": "login", "description": "tokio::task::spawn_blocking executes Argon2::default().verify_password (lines 79-87) without Semaphore bounds." }
+    ],
+    "remediation": "Gate Argon2id verification with a bounded tokio::sync::Semaphore (returning 429/503 when saturated), cap password length (e.g. <= 1024 bytes), and add per-account exponential backoff."
+  },
+  {
+    "verdict": "confirmed",
+    "severity": "low",
+    "fingerprint": "shared-auth.jwt.no-server-side-revocation-on-logout",
+    "title": "Stateless EdDSA JWT remains valid after POST /logout until token expiration",
+    "description": "POST /logout clears the browser's crypt_session cookie via Max-Age=0, but JwtVerifier::verify validates tokens purely statelessly without tracking revoked jti identifiers. Any previously captured token remains accepted until claims.exp (default 3600s).",
+    "root_cause": "services/key-gate/src/main.rs:124-137 does not record revoked jti values, and crates/shared-auth/src/lib.rs:176-190 checks signature and timestamps without a revocation store.",
+    "trace": [
+      { "kind": "issuance", "file": "crates/shared-auth/src/lib.rs", "line": 115, "scope": "JwtIssuer::issue", "description": "Mints unique Uuid jti per login." },
+      { "kind": "logout", "file": "services/key-gate/src/main.rs", "line": 124, "scope": "logout", "description": "Clears client cookie without server-side jti revocation." },
+      { "kind": "verification", "file": "crates/shared-auth/src/lib.rs", "line": 176, "scope": "JwtVerifier::verify", "description": "Accepts any unexpired EdDSA token." }
+    ],
+    "remediation": "Maintain a shared jti revocation list (with TTL = remaining exp) checked by jwt-validator / JwtVerifier, and close active WebSocket sessions on logout."
+  },
+  {
+    "verdict": "confirmed",
+    "severity": "low",
+    "fingerprint": "crypt-processor/ws-missing-pong-and-send-timeouts",
+    "title": "WebSocket loop omits Pong liveness verification, outbound send timeout, and JWT expiration cutoff",
+    "description": "crypt-processor sends WsMessage Ping every 20 seconds, which continually resets Nginx proxy_read_timeout (3600s), while discarding WsMessage::Pong frames and omitting both a pong-staleness deadline and a session.text send timeout.",
+    "root_cause": "services/crypt-processor/src/ws.rs:184-217 ignores WsMessage::Pong at line 198, never checks last_pong age, and awaits session.text/ping without tokio::time::timeout.",
+    "trace": [
+      { "kind": "loop", "file": "services/crypt-processor/src/ws.rs", "line": 185, "scope": "websocket", "description": "20s ping_timer emits ping without tracking Pong replies or claims.exp." },
+      { "kind": "discard", "file": "services/crypt-processor/src/ws.rs", "line": 198, "scope": "websocket", "description": "Incoming Pong frames fall into _ => {}." }
+    ],
+    "remediation": "Track last_pong (close if silent > 60s), wrap session.text/ping in tokio::time::timeout, and enforce claims.exp via sleep_until."
+  },
+  {
+    "verdict": "confirmed",
+    "severity": "low",
+    "fingerprint": "nginx/nginx.conf::csp-unsafe-inline-scripts",
+    "title": "Content-Security-Policy permits 'unsafe-inline' for script-src and style-src",
+    "description": "nginx/nginx.conf sets script-src 'self' 'unsafe-inline', weakening XSS defense-in-depth despite SvelteKit supporting hash-based CSP for static builds.",
+    "root_cause": "nginx/nginx.conf:64 includes 'unsafe-inline' in script-src and style-src instead of configuring SvelteKit kit.csp hashes.",
+    "trace": [
+      { "kind": "header", "file": "nginx/nginx.conf", "line": 64, "scope": "server", "description": "Content-Security-Policy includes 'unsafe-inline' in script-src and style-src." }
+    ],
+    "remediation": "Enable kit.csp (mode: 'hash') in frontend/svelte.config.js or pin the static bootstrap script hash in Nginx and remove 'unsafe-inline' from script-src."
+  },
+  {
+    "verdict": "confirmed",
+    "severity": "low",
+    "fingerprint": "backend/keystore-metadata-reads-private-keys",
+    "title": "KeyStore::load_metadata_from_file reads and decodes secret keys inside key-gate",
+    "description": "KeyStore::load_metadata_from_file invokes Self::load_from_file, causing key-gate to require read access to the private keystore JSON and briefly decode ML-KEM-1024 and X25519 secret keys into stack arrays.",
+    "root_cause": "backend/src/keystore.rs:327-330 delegates load_metadata_from_file to load_from_file.",
+    "trace": [
+      { "kind": "caller", "file": "services/key-gate/src/main.rs", "line": 297, "scope": "main", "description": "key-gate calls KeyStore::load_metadata_from_file." },
+      { "kind": "sink", "file": "backend/src/keystore.rs", "line": 328, "scope": "KeyStore::load_metadata_from_file", "description": "Calls load_from_file, decoding secret seeds/keys (lines 270, 292)." }
+    ],
+    "remediation": "Write a separate public metadata JSON file for key-gate or deserialize only active_key_id, suite, and key IDs in load_metadata_from_file."
+  },
+  {
+    "verdict": "confirmed",
+    "severity": "low",
+    "fingerprint": "backend/keystore-predictable-tmp-and-windows-acl",
+    "title": "Predictable .json.tmp path with truncate(true) and missing Windows DACLs on secret files",
+    "description": "KeyStore::save_to_file writes to path.with_extension(\"json.tmp\") using create(true).truncate(true) rather than an unpredictable create_new(true) temp file, preserving pre-existing permissions or following symlinks on Unix, and neither save_to_file nor write_restricted_file restricts Windows DACLs.",
+    "root_cause": "backend/src/keystore.rs:217-229 and services/key-gate/src/main.rs:173-189 use OpenOptions::create(true).truncate(true) with #[cfg(unix)] mode(0o600) only.",
+    "trace": [
+      { "kind": "write", "file": "backend/src/keystore.rs", "line": 217, "scope": "KeyStore::save_to_file", "description": "Opens deterministic .json.tmp with create(true).truncate(true)." },
+      { "kind": "write", "file": "services/key-gate/src/main.rs", "line": 173, "scope": "write_restricted_file", "description": "Uses create(true).truncate(true) without create_new(true) or Windows ACLs." }
+    ],
+    "remediation": "Use CSPRNG-suffixed temp files with create_new(true) (O_EXCL) before atomic rename, and apply restrictive Windows DACLs or envelope encryption at rest."
+  },
+  {
+    "verdict": "confirmed",
+    "severity": "low",
+    "fingerprint": "key-gate.logout.cross-site-forced-logout-csrf",
+    "title": "POST /logout clears session cookie without Origin/Sec-Fetch-Site or CSRF validation",
+    "description": "Although SameSite=Strict prevents sending crypt_session cross-site, a cross-site HTML form POST to /api/auth/logout receives Set-Cookie: crypt_session=; Max-Age=0 and clears the user's active session cookie.",
+    "root_cause": "services/key-gate/src/main.rs:124-137 accepts parameterless POST /logout without checking Origin, Sec-Fetch-Site, or JSON content-type.",
+    "trace": [
+      { "kind": "handler", "file": "services/key-gate/src/main.rs", "line": 124, "scope": "logout", "description": "Unconditionally emits Max-Age=0 cookie deletion response." }
+    ],
+    "remediation": "Verify Origin / Sec-Fetch-Site or require a custom header / AuthenticatedUser on POST /logout."
+  },
+  {
+    "verdict": "confirmed",
+    "severity": "low",
+    "fingerprint": "shared-auth.headers.utf8-slice-panic",
+    "title": "extract_token_from_headers panics if non-HTTP callers pass UTF-8 multi-byte chars at byte index 7",
+    "description": "extract_token_from_headers checks trimmed.len() > 7 and slices trimmed[..7] / trimmed[7..]. Actix HeaderValue::to_str() prevents non-ASCII bytes over HTTP, but direct Rust callers passing multi-byte UTF-8 strings spanning byte 7 trigger a slice panic.",
+    "root_cause": "crates/shared-auth/src/lib.rs:215-216 slices by byte index 7 without char-boundary checks.",
+    "trace": [
+      { "kind": "function", "file": "crates/shared-auth/src/lib.rs", "line": 215, "scope": "extract_token_from_headers", "description": "trimmed[..7] panics if byte 7 falls inside a multi-byte UTF-8 character." }
+    ],
+    "remediation": "Replace fixed byte slicing with trimmed.get(..7) and trimmed.get(7..)."
+  },
+  {
+    "verdict": "confirmed",
+    "severity": "informational",
+    "fingerprint": "frontend/ws-1006-auth-retry-and-dev-script-hygiene",
+    "title": "Minor client/script hygiene: WS 1006 reconnect on 401/403, dev-start.sh sudo nginx lifecycle, and .gitignore frontend/.env",
+    "description": "Three low-impact operational hygiene items: (1) frontend/src/lib/ws.js:51-66 retries code 1006 up to 5 times when Nginx/crypt-processor rejects WS upgrades with HTTP 401/403; (2) dev-start.sh:19-21,40-42,124-131 invokes kill without numeric regex checks, runs sudo nginx without stopping it in cleanup(), and tracks only the subshell PID for pnpm dev; (3) .gitignore ignores root /.env but not frontend/.env*.",
+    "root_cause": "Minor edge-case handling in client WS reconnect loop, dev startup script, and .gitignore.",
+    "trace": [
+      { "kind": "ws_client", "file": "frontend/src/lib/ws.js", "line": 53, "scope": "onclose", "description": "Stops reconnect only on WS close codes 1008, 4001, 4003 (not HTTP 401/403 code 1006)." },
+      { "kind": "script", "file": "dev-start.sh", "line": 129, "scope": "nginx", "description": "Starts sudo nginx without -c on reload or stop in cleanup()." },
+      { "kind": "gitignore", "file": ".gitignore", "line": 5, "scope": "root", "description": "Ignores /.env only, not frontend/.env*." }
+    ],
+    "remediation": "Check fetchMe() on WS code 1006 before reconnecting, harden dev-start.sh PID/Nginx lifecycle, and add frontend/.env* to .gitignore."
+  },
+  {
+    "verdict": "needs_validation",
+    "fingerprint": "iggy-messaging/plaintext-tcp-default-creds-and-unsigned-jobs",
+    "title": "Apache Iggy plaintext iggy+tcp:// transport, default iggy:iggy credentials, shared root user, and unsigned CryptJobMessage",
+    "description": "docker-compose.yml, .env.example, and dev-start.sh configure plaintext iggy+tcp://iggy:iggy@127.0.0.1:8090 shared by crypt-gate and crypt-processor, while CryptJobMessage carries user plaintext for encrypt operations without message authentication.",
+    "claimed_root_cause": "IggyConfig::from_env() accepts non-TLS connection strings and no per-service Iggy ACLs or CryptJobMessage MAC/signature exist in-repo; actual broker binding, TLS, credentials, and ACLs depend on deployment.",
+    "trace": [
+      { "kind": "config", "file": "docker-compose.yml", "line": 10, "scope": "iggy", "description": "Defaults IGGY_ROOT_USERNAME/PASSWORD to iggy:iggy on 127.0.0.1:8090." },
+      { "kind": "config", "file": ".env.example", "line": 13, "scope": "env", "description": "Supplies plaintext iggy+tcp://iggy:iggy@127.0.0.1:8090." },
+      { "kind": "sink", "file": "services/crypt-processor/src/main.rs", "line": 151, "scope": "run_topic_consumer", "description": "Executes deserialized CryptJobMessage without producer signature verification." }
+    ],
+    "blockers": [
+      "Production IGGY_CONNECTION_STRING, TLS/mTLS config, and provisioned Iggy user/topic ACLs are outside repository scope."
+    ],
+    "validation_plan": {
+      "deployment": "Verify production uses non-root least-privilege Iggy users (produce-only for crypt-gate, consume-only for crypt-processor), TLS transport, and/or message authentication."
+    }
+  },
+  {
+    "verdict": "needs_validation",
+    "fingerprint": "nginx-and-cookies/cleartext-http-dev-defaults",
+    "title": "Active cleartext HTTP :80 listener in nginx.conf and COOKIE_SECURE=false in dev env templates",
+    "description": "key-gate defaults cookie_secure to true when COOKIE_SECURE is unset, but nginx/nginx.conf activates only port 80 (with TLS :443 commented out) and .env.example / dev-start.sh set COOKIE_SECURE=false for localhost dev.",
+    "claimed_root_cause": "If production deploys nginx.conf or .env.example verbatim without external TLS termination and COOKIE_SECURE=true, cookies and credentials traverse cleartext HTTP/WS.",
+    "trace": [
+      { "kind": "nginx", "file": "nginx/nginx.conf", "line": 56, "scope": "server", "description": "Active listener is port 80; HTTPS server block (lines 186-194) is commented out." },
+      { "kind": "env", "file": ".env.example", "line": 20, "scope": "COOKIE_SECURE", "description": "Sets COOKIE_SECURE=false for local dev." }
+    ],
+    "blockers": [
+      "External TLS terminator / production ingress and environment overrides live outside the repository."
+    ],
+    "validation_plan": {
+      "deployment": "Confirm production enables TLS/WSS on :443 with HTTP->HTTPS redirect, sets COOKIE_SECURE=true, and removes localhost origins."
+    }
+  },
+  {
+    "verdict": "needs_validation",
+    "fingerprint": "crypt-processor/iggy-consumer-err-spin-and-offset-semantics",
+    "title": "Unbacked-off Err branch in run_topic_consumer and iggy 0.12 AutoCommit behavior on skipped malformed payloads",
+    "description": "run_topic_consumer executes continue immediately on consumer.next().await Err(err) without sleep backoff and skips malformed JSON under CommitPolicy::Auto(CommitAfter::Processing).",
+    "claimed_root_cause": "Whether iggy 0.12 sleeps internally on Stream Err and persists AutoCommit offsets across restarts when malformed payloads are skipped depends on iggy crate internals and live broker behavior.",
+    "trace": [
+      { "kind": "consumer", "file": "services/crypt-processor/src/main.rs", "line": 122, "scope": "run_topic_consumer", "description": "Configures CommitPolicy::Auto and continues immediately on Err (lines 141-161)." }
+    ],
+    "blockers": [
+      "Live Apache Iggy broker tests were not executed in this source-only audit."
+    ],
+    "validation_plan": {
+      "local": "Test broker disconnect/topic deletion and malformed JSON restart behavior against a local Apache Iggy instance, and add bounded backoff on consecutive Err."
+    }
+  },
+  {
+    "verdict": "needs_validation",
+    "fingerprint": "iggy-messaging/multi-partition-producer-consumer-mismatch",
+    "title": "Producer uses Partitioning::balanced() while consumer reads only partition 0",
+    "description": "crypt-gate creates topics with 1 partition and Partitioning::balanced(), whereas crypt-processor hardcodes .partitions([0]). If topics are externally provisioned with >1 partition, jobs on partitions >= 1 would not be consumed.",
+    "claimed_root_cause": "Default auto-created topics have 1 partition (safe), but externally scaled multi-partition topics depend on deployment provisioning.",
+    "trace": [
+      { "kind": "producer", "file": "services/crypt-gate/src/main.rs", "line": 130, "scope": "init_topic_producer", "description": "Uses Partitioning::balanced() and create_topic_if_not_exists(1, ...)." },
+      { "kind": "consumer", "file": "services/crypt-processor/src/main.rs", "line": 121, "scope": "run_topic_consumer", "description": "Hardcodes .partitions([0])." }
+    ],
+    "blockers": [
+      "Whether production Iggy topics ever exceed 1 partition is external runtime configuration."
+    ],
+    "validation_plan": {
+      "deployment": "Ensure topic partition counts match consumer configuration or switch crypt-processor to a consumer group / dynamic partition range."
+    }
+  },
+  {
+    "verdict": "rejected",
+    "fingerprint": "nginx/nginx.conf::auth-request-blocks-options-preflight",
+    "title": "Hypothesis: auth_request /_auth_verify blocks CORS OPTIONS preflight in /api/crypt/",
+    "reason": "Nginx executes ngx_http_rewrite_module (if ($request_method = 'OPTIONS') { return 204; }) in NGX_HTTP_REWRITE_PHASE prior to NGX_HTTP_ACCESS_PHASE (auth_request), so OPTIONS requests return 204 before /_auth_verify runs."
+  },
+  {
+    "verdict": "rejected",
+    "fingerprint": "shared-auth/jwt-algorithm-confusion-or-weak-claims",
+    "title": "Hypothesis: JWT verifier accepts HS256 or weak/missing claims",
+    "reason": "JwtVerifier pins Algorithm::EdDSA, requires exp/nbf/iss/aud/sub, validates exp and nbf with leeway=5, and rejects blank sub/jti (verified by shared-auth unit tests)."
+  },
+  {
+    "verdict": "rejected",
+    "fingerprint": "crypt-processor/ws-cross-session-or-origin-bypass",
+    "title": "Hypothesis: WebSocketManager leaks responses across users/sessions or bypasses OriginAllowlist",
+    "reason": "SessionKey { user_id, session_id } uses structured equality from verified JWT claims, global broadcast/pending_messages are removed, and OriginAllowlist fails closed via exact normalized HashSet matching (verified by unit tests)."
+  },
+  {
+    "verdict": "rejected",
+    "fingerprint": "backend/crypt-aad-u32-length-prefix-truncation",
+    "title": "Hypothesis: field.len() as u32 in build_aad causes length-prefix truncation over application inputs",
+    "reason": "All AAD fields are bounded well below 4 GiB by HTTP/JWT limits (suite 57B, context <=128B, kem_ct 1568B, eph_pub 32B, MAX_ENVELOPE_JSON_BYTES 512 KiB). Retained as library defense-in-depth note."
+  }
+]

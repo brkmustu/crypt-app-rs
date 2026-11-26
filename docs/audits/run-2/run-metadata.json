@@ -1,0 +1,46 @@
+{
+  "run_id": "run-2",
+  "repo": "crypt-app-rs",
+  "target": ".",
+  "source_ref": {
+    "commit": "228f1d7",
+    "dirty": false,
+    "dirty_notes": "Clean working tree at commit 228f1d7 (post Steps 2-6 transformation)"
+  },
+  "profile": "post-transformation-verification",
+  "scope_paths": [
+    "backend",
+    "crates",
+    "services",
+    "nginx",
+    "frontend",
+    "dev-start.sh",
+    "docker-compose.yml",
+    ".env.example",
+    "Cargo.toml",
+    "Cargo.lock",
+    ".gitignore"
+  ],
+  "budget": null,
+  "execution_policy": "sandboxed-source-and-local-only",
+  "platform_notes": "Windows host: external security-audit-skill/ directory is not present on this machine (excluded per .gitignore), so run-2 replicates the 4-domain parallel auditor methodology from run-1 using static source inspection plus local Cargo test/clippy and Vite build verification. Live Apache Iggy and Nginx runtime probing were omitted.",
+  "prior_runs": [
+    "run-1"
+  ],
+  "agents_run": {
+    "auditors": [
+      "Crypto & Availability Auditor",
+      "Auth & API Auditor",
+      "WebSocket & Messaging Auditor",
+      "Edge, Frontend & Supply-Chain Auditor"
+    ],
+    "parent_cross_verification": true
+  },
+  "validation": {
+    "run_1_confirmed_remediated": "10 / 10 remediated",
+    "run_1_needs_validation_status": "2 remediated, 2 partially remediated / replaced (tracked in run-2 needs_validation)",
+    "run_1_deferred_status": "2 / 2 remediated",
+    "run_2_findings_summary": "11 confirmed (0 critical, 0 high, 3 medium, 7 low, 1 informational), 4 needs_validation, 4 rejected"
+  },
+  "run_status": "complete"
+}
