@@ -305,7 +305,62 @@ pub struct OutboxOpRecord {
     pub last_error: Option<String>,
 }
 
-// --- Internal parsql SQLite Models ---
+// --- Internal parsql SQLite Models & FromRow Implementations ---
+
+fn col_err(column: &str, err: impl fmt::Display) -> ParsqlError {
+    ParsqlError::ColumnDecode {
+        column: column.to_string(),
+        message: err.to_string(),
+    }
+}
+
+macro_rules! sq_col {
+    ($row:expr, $name:literal) => {
+        $row.get($name).map_err(|e| col_err($name, e))?
+    };
+}
+
+impl<'a> FromRow<SqliteRow<'a>> for CachedVaultRecord {
+    type Error = ParsqlError;
+
+    fn from_row(row: &SqliteRow<'a>) -> Result<Self, ParsqlError> {
+        let rev: i64 = sq_col!(row, "revision");
+        let blob_json: String = sq_col!(row, "vault_blob_json");
+        let raw_sync: String = sq_col!(row, "sync_state");
+        Ok(Self {
+            vault_id: sq_col!(row, "vault_id"),
+            user_id: sq_col!(row, "user_id"),
+            parent_vault_id: sq_col!(row, "parent_vault_id"),
+            revision: u64::try_from(rev).map_err(|e| col_err("revision", e))?,
+            vault: serde_json::from_str(&blob_json).map_err(|e| col_err("vault_blob_json", e))?,
+            updated_by_device_id: sq_col!(row, "updated_by_device_id"),
+            updated_at: sq_col!(row, "updated_at"),
+            deleted_at: sq_col!(row, "deleted_at"),
+            sync_state: SyncState::parse(&raw_sync).map_err(|e| col_err("sync_state", e))?,
+        })
+    }
+}
+
+impl<'a> FromRow<SqliteRow<'a>> for CachedChunkRecord {
+    type Error = ParsqlError;
+
+    fn from_row(row: &SqliteRow<'a>) -> Result<Self, ParsqlError> {
+        let idx: i64 = sq_col!(row, "chunk_index");
+        let chunk_json: String = sq_col!(row, "chunk_json");
+        let size_bytes: i64 = sq_col!(row, "size_bytes");
+        let synced: i64 = sq_col!(row, "synced");
+        Ok(Self {
+            user_id: sq_col!(row, "user_id"),
+            blob_id: sq_col!(row, "blob_id"),
+            vault_id: sq_col!(row, "vault_id"),
+            file_id: sq_col!(row, "file_id"),
+            chunk_index: u32::try_from(idx).map_err(|e| col_err("chunk_index", e))?,
+            chunk: serde_json::from_str(&chunk_json).map_err(|e| col_err("chunk_json", e))?,
+            size_bytes: u64::try_from(size_bytes).map_err(|e| col_err("size_bytes", e))?,
+            synced: synced != 0,
+        })
+    }
+}
 
 #[derive(Insertable, SqlParams)]
 #[table("local_device_identities")]
@@ -344,14 +399,8 @@ struct UpdateAccessToken {
     user_id: String,
 }
 
-#[derive(FromRow)]
-struct AccessTokenRow {
-    encrypted_access_token: Option<Vec<u8>>,
-}
-
 #[derive(Queryable, SqlParams)]
 #[table("local_device_identities")]
-#[result(AccessTokenRow)]
 #[select("encrypted_access_token")]
 #[where_clause("user_id = :user_id")]
 struct AccessTokenQuery {
@@ -363,39 +412,6 @@ struct AccessTokenQuery {
 #[where_clause("user_id = :user_id")]
 struct DeleteDeviceIdentity {
     user_id: String,
-}
-
-#[derive(FromRow)]
-struct CachedVaultRow {
-    vault_id: String,
-    user_id: String,
-    parent_vault_id: Option<String>,
-    revision: i64,
-    vault_blob_json: String,
-    updated_by_device_id: String,
-    updated_at: i64,
-    deleted_at: Option<i64>,
-    sync_state: String,
-}
-
-impl TryFrom<CachedVaultRow> for CachedVaultRecord {
-    type Error = MobileStoreError;
-
-    fn try_from(row: CachedVaultRow) -> Result<Self, Self::Error> {
-        let revision = u64::try_from(row.revision)
-            .map_err(|_| MobileStoreError::InvalidInput("Negative cached vault revision".into()))?;
-        Ok(Self {
-            vault_id: row.vault_id,
-            user_id: row.user_id,
-            parent_vault_id: row.parent_vault_id,
-            revision,
-            vault: serde_json::from_str(&row.vault_blob_json)?,
-            updated_by_device_id: row.updated_by_device_id,
-            updated_at: row.updated_at,
-            deleted_at: row.deleted_at,
-            sync_state: SyncState::parse(&row.sync_state)?,
-        })
-    }
 }
 
 #[derive(Insertable, SqlParams)]
@@ -436,64 +452,17 @@ struct SoftDeleteLocalVault {
     vault_id: String,
 }
 
-#[derive(Queryable, SqlParams)]
+#[derive(Filterable, Default)]
 #[table("local_vaults")]
-#[result(CachedVaultRow)]
-#[where_clause("user_id = :user_id AND vault_id = :vault_id")]
-struct LocalVaultQuery {
-    user_id: String,
-    vault_id: String,
-}
-
-#[derive(Filterable)]
-#[table("local_vaults")]
-#[result(CachedVaultRow)]
+#[result(CachedVaultRecord)]
 #[default_order_by("updated_at DESC")]
 struct LocalVaultFilter {
     #[filter(op = "eq")]
     user_id: String,
+    #[filter(op = "eq")]
+    vault_id: Option<String>,
     #[filter(op = "is_null", column = "deleted_at")]
     only_active: bool,
-}
-
-#[derive(FromRow)]
-struct CachedChunkRow {
-    user_id: String,
-    blob_id: String,
-    vault_id: String,
-    file_id: String,
-    chunk_index: i64,
-    chunk_json: String,
-    size_bytes: i64,
-    synced: i64,
-}
-
-impl TryFrom<CachedChunkRow> for CachedChunkRecord {
-    type Error = MobileStoreError;
-
-    fn try_from(row: CachedChunkRow) -> Result<Self, Self::Error> {
-        Ok(Self {
-            user_id: row.user_id,
-            blob_id: row.blob_id,
-            vault_id: row.vault_id,
-            file_id: row.file_id,
-            chunk_index: u32::try_from(row.chunk_index)
-                .map_err(|_| MobileStoreError::InvalidInput("Invalid chunk_index".into()))?,
-            chunk: serde_json::from_str(&row.chunk_json)?,
-            size_bytes: u64::try_from(row.size_bytes)
-                .map_err(|_| MobileStoreError::InvalidInput("Invalid size_bytes".into()))?,
-            synced: row.synced != 0,
-        })
-    }
-}
-
-#[derive(Queryable, SqlParams)]
-#[table("local_chunks")]
-#[result(CachedChunkRow)]
-#[where_clause("user_id = :user_id AND blob_id = :blob_id")]
-struct LocalChunkQuery {
-    user_id: String,
-    blob_id: String,
 }
 
 #[derive(Updateable, UpdateParams)]
@@ -506,13 +475,17 @@ struct MarkChunkSynced {
     blob_id: String,
 }
 
-#[derive(Queryable, SqlParams)]
+#[derive(Filterable, Default)]
 #[table("local_chunks")]
-#[result(CachedChunkRow)]
-#[where_clause("user_id = :user_id AND synced = 0")]
-#[order_by("file_id ASC, chunk_index ASC")]
-struct UnsyncedChunksQuery {
+#[result(CachedChunkRecord)]
+#[default_order_by("file_id ASC, chunk_index ASC")]
+struct LocalChunkFilter {
+    #[filter(op = "eq")]
     user_id: String,
+    #[filter(op = "eq")]
+    blob_id: Option<String>,
+    #[filter(op = "eq")]
+    synced: Option<i64>,
 }
 
 #[derive(Deletable, SqlParams)]
@@ -893,14 +866,11 @@ impl MobileStore {
         &self,
         user_id: &str,
     ) -> Result<Option<StoredDeviceRecord>, MobileStoreError> {
-        let uid = user_id.to_string();
-        let row_opt = self
-            .run_db(move |conn| {
-                Ok(conn.fetch_optional(&DeviceIdentityQuery { user_id: uid })?)
-            })
-            .await?;
-
-        let Some(row) = row_opt else {
+        let query = DeviceIdentityQuery { user_id: user_id.to_string() };
+        let Some(row) = self
+            .run_db(move |conn| Ok(conn.fetch_optional(&query)?))
+            .await?
+        else {
             return Ok(None);
         };
 
@@ -940,15 +910,11 @@ impl MobileStore {
             )?),
             _ => None,
         };
-        let uid = user_id.to_string();
-        let affected = self
-            .run_db(move |conn| {
-                Ok(conn.update(&UpdateAccessToken {
-                    encrypted_access_token: encrypted_token,
-                    user_id: uid,
-                })?)
-            })
-            .await?;
+        let cmd = UpdateAccessToken {
+            encrypted_access_token: encrypted_token,
+            user_id: user_id.to_string(),
+        };
+        let affected = self.run_db(move |conn| Ok(conn.update(&cmd)?)).await?;
 
         if affected == 0 {
             return Err(MobileStoreError::InvalidInput(format!(
@@ -962,12 +928,16 @@ impl MobileStore {
         &self,
         user_id: &str,
     ) -> Result<Option<String>, MobileStoreError> {
-        let uid = user_id.to_string();
-        let row_opt = self
-            .run_db(move |conn| Ok(conn.fetch_optional(&AccessTokenQuery { user_id: uid })?))
+        let query = AccessTokenQuery { user_id: user_id.to_string() };
+        let rows: Vec<Option<Vec<u8>>> = self
+            .run_db(move |conn| {
+                Ok(conn.select_all(&query, |r| {
+                    Ok(sq_col!(r, "encrypted_access_token"))
+                })?)
+            })
             .await?;
 
-        let Some(blob) = row_opt.and_then(|r| r.encrypted_access_token) else {
+        let Some(blob) = rows.into_iter().next().flatten() else {
             return Ok(None);
         };
         let plain = self.unwrap_secret("access-token", user_id, b"", &blob)?;
@@ -977,9 +947,9 @@ impl MobileStore {
     }
 
     pub async fn clear_device_identity(&self, user_id: &str) -> Result<(), MobileStoreError> {
-        let uid = user_id.to_string();
+        let cmd = DeleteDeviceIdentity { user_id: user_id.to_string() };
         self.run_db(move |conn| {
-            conn.delete(&DeleteDeviceIdentity { user_id: uid })?;
+            conn.delete(&cmd)?;
             Ok(())
         })
         .await
@@ -1025,18 +995,13 @@ impl MobileStore {
     ) -> Result<bool, MobileStoreError> {
         let rev = i64::try_from(revision)
             .map_err(|_| MobileStoreError::InvalidInput("Vault revision overflow".into()))?;
-        let uid = user_id.to_string();
-        let vid = vault_id.to_string();
-        self.run_db(move |conn| {
-            let affected = conn.update(&MarkVaultSynced {
-                sync_state: SyncState::Synced.as_str().to_string(),
-                revision: rev,
-                user_id: uid,
-                vault_id: vid,
-            })?;
-            Ok(affected > 0)
-        })
-        .await
+        let cmd = MarkVaultSynced {
+            sync_state: SyncState::Synced.as_str().to_string(),
+            revision: rev,
+            user_id: user_id.to_string(),
+            vault_id: vault_id.to_string(),
+        };
+        self.run_db(move |conn| Ok(conn.update(&cmd)? > 0)).await
     }
 
     pub async fn soft_delete_local_vault(
@@ -1046,19 +1011,14 @@ impl MobileStore {
         deleted_at: i64,
         sync_state: SyncState,
     ) -> Result<bool, MobileStoreError> {
-        let uid = user_id.to_string();
-        let vid = vault_id.to_string();
-        self.run_db(move |conn| {
-            let affected = conn.update(&SoftDeleteLocalVault {
-                deleted_at,
-                updated_at: deleted_at,
-                sync_state: sync_state.as_str().to_string(),
-                user_id: uid,
-                vault_id: vid,
-            })?;
-            Ok(affected > 0)
-        })
-        .await
+        let cmd = SoftDeleteLocalVault {
+            deleted_at,
+            updated_at: deleted_at,
+            sync_state: sync_state.as_str().to_string(),
+            user_id: user_id.to_string(),
+            vault_id: vault_id.to_string(),
+        };
+        self.run_db(move |conn| Ok(conn.update(&cmd)? > 0)).await
     }
 
     pub async fn get_local_vault(
@@ -1066,17 +1026,13 @@ impl MobileStore {
         user_id: &str,
         vault_id: &str,
     ) -> Result<Option<CachedVaultRecord>, MobileStoreError> {
-        let uid = user_id.to_string();
-        let vid = vault_id.to_string();
-        self.run_db(move |conn| {
-            conn.fetch_optional(&LocalVaultQuery {
-                user_id: uid,
-                vault_id: vid,
-            })?
-            .map(CachedVaultRecord::try_from)
-            .transpose()
-        })
-        .await
+        let query = LocalVaultFilter {
+            user_id: user_id.to_string(),
+            vault_id: Some(vault_id.to_string()),
+            ..Default::default()
+        };
+        self.run_db(move |conn| Ok(conn.filter(&query)?.into_iter().next()))
+            .await
     }
 
     pub async fn list_local_vaults(
@@ -1084,17 +1040,12 @@ impl MobileStore {
         user_id: &str,
         include_deleted: bool,
     ) -> Result<Vec<CachedVaultRecord>, MobileStoreError> {
-        let uid = user_id.to_string();
-        self.run_db(move |conn| {
-            conn.filter(&LocalVaultFilter {
-                user_id: uid,
-                only_active: !include_deleted,
-            })?
-            .into_iter()
-            .map(CachedVaultRecord::try_from)
-            .collect()
-        })
-        .await
+        let query = LocalVaultFilter {
+            user_id: user_id.to_string(),
+            only_active: !include_deleted,
+            ..Default::default()
+        };
+        self.run_db(move |conn| Ok(conn.filter(&query)?)).await
     }
 
     // --- Offline-First Content-Addressed Encrypted Chunks ---
@@ -1153,17 +1104,13 @@ impl MobileStore {
         user_id: &str,
         blob_id: &str,
     ) -> Result<Option<CachedChunkRecord>, MobileStoreError> {
-        let uid = user_id.to_string();
-        let bid = blob_id.to_string();
-        self.run_db(move |conn| {
-            conn.fetch_optional(&LocalChunkQuery {
-                user_id: uid,
-                blob_id: bid,
-            })?
-            .map(CachedChunkRecord::try_from)
-            .transpose()
-        })
-        .await
+        let query = LocalChunkFilter {
+            user_id: user_id.to_string(),
+            blob_id: Some(blob_id.to_string()),
+            ..Default::default()
+        };
+        self.run_db(move |conn| Ok(conn.filter(&query)?.into_iter().next()))
+            .await
     }
 
     pub async fn mark_chunk_synced(
@@ -1171,31 +1118,24 @@ impl MobileStore {
         user_id: &str,
         blob_id: &str,
     ) -> Result<bool, MobileStoreError> {
-        let uid = user_id.to_string();
-        let bid = blob_id.to_string();
-        self.run_db(move |conn| {
-            let affected = conn.update(&MarkChunkSynced {
-                synced: 1,
-                user_id: uid,
-                blob_id: bid,
-            })?;
-            Ok(affected > 0)
-        })
-        .await
+        let cmd = MarkChunkSynced {
+            synced: 1,
+            user_id: user_id.to_string(),
+            blob_id: blob_id.to_string(),
+        };
+        self.run_db(move |conn| Ok(conn.update(&cmd)? > 0)).await
     }
 
     pub async fn list_unsynced_chunks(
         &self,
         user_id: &str,
     ) -> Result<Vec<CachedChunkRecord>, MobileStoreError> {
-        let uid = user_id.to_string();
-        self.run_db(move |conn| {
-            conn.fetch_all(&UnsyncedChunksQuery { user_id: uid })?
-                .into_iter()
-                .map(CachedChunkRecord::try_from)
-                .collect()
-        })
-        .await
+        let query = LocalChunkFilter {
+            user_id: user_id.to_string(),
+            synced: Some(0),
+            ..Default::default()
+        };
+        self.run_db(move |conn| Ok(conn.filter(&query)?)).await
     }
 
     // --- Trusted Devices Cache ---
@@ -1240,9 +1180,9 @@ impl MobileStore {
         &self,
         user_id: &str,
     ) -> Result<Vec<CachedTrustedDevice>, MobileStoreError> {
-        let uid = user_id.to_string();
+        let query = ListTrustedDevicesQuery { user_id: user_id.to_string() };
         self.run_db(move |conn| {
-            conn.fetch_all(&ListTrustedDevicesQuery { user_id: uid })?
+            conn.fetch_all(&query)?
                 .into_iter()
                 .map(CachedTrustedDevice::try_from)
                 .collect()
@@ -1293,9 +1233,9 @@ impl MobileStore {
         &self,
         user_id: &str,
     ) -> Result<Vec<OutboxOpRecord>, MobileStoreError> {
-        let uid = user_id.to_string();
+        let query = ListOutboxQuery { user_id: user_id.to_string() };
         self.run_db(move |conn| {
-            conn.fetch_all(&ListOutboxQuery { user_id: uid })?
+            conn.fetch_all(&query)?
                 .into_iter()
                 .map(OutboxOpRecord::try_from)
                 .collect()
@@ -1308,16 +1248,11 @@ impl MobileStore {
         user_id: &str,
         op_id: &str,
     ) -> Result<bool, MobileStoreError> {
-        let uid = user_id.to_string();
-        let oid = op_id.to_string();
-        self.run_db(move |conn| {
-            let affected = conn.delete(&DeleteOutboxOp {
-                user_id: uid,
-                op_id: oid,
-            })?;
-            Ok(affected > 0)
-        })
-        .await
+        let cmd = DeleteOutboxOp {
+            user_id: user_id.to_string(),
+            op_id: op_id.to_string(),
+        };
+        self.run_db(move |conn| Ok(conn.delete(&cmd)? > 0)).await
     }
 
     pub async fn record_outbox_failure(

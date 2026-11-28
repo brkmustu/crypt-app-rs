@@ -117,16 +117,44 @@ pub struct TransferMailboxRecord {
     pub expires_at: i64,
 }
 
-// --- Internal parsql Query / Command / Filter Models ---
-
-#[derive(FromRow)]
-struct PasswordHashRow {
-    password_hash: String,
+fn col_err(column: &str, err: impl fmt::Display) -> ParsqlError {
+    ParsqlError::ColumnDecode {
+        column: column.to_string(),
+        message: err.to_string(),
+    }
 }
+
+macro_rules! pg_col {
+    ($row:expr, $name:literal) => {
+        $row.try_get($name).map_err(|e| col_err($name, e))?
+    };
+}
+
+impl FromRow<PgRow> for DeviceRecord {
+    type Error = ParsqlError;
+
+    fn from_row(row: &PgRow) -> Result<Self, ParsqlError> {
+        let raw_status: String = pg_col!(row, "status");
+        Ok(Self {
+            device_id: pg_col!(row, "device_id"),
+            user_id: pg_col!(row, "user_id"),
+            device_name: pg_col!(row, "device_name"),
+            platform: pg_col!(row, "platform"),
+            status: DeviceStatus::parse(&raw_status).map_err(|e| col_err("status", e))?,
+            public_identity_json: pg_col!(row, "public_identity_json"),
+            trust_cert_json: pg_col!(row, "trust_cert_json"),
+            sas_code: pg_col!(row, "sas_code"),
+            created_at: pg_col!(row, "created_at"),
+            approved_at: pg_col!(row, "approved_at"),
+            revoked_at: pg_col!(row, "revoked_at"),
+        })
+    }
+}
+
+// --- Internal parsql Query / Command / Filter Models ---
 
 #[derive(Queryable, SqlParams)]
 #[table("users")]
-#[result(PasswordHashRow)]
 #[select("password_hash")]
 #[where_clause("username = :username")]
 struct UserByNameQuery {
@@ -151,73 +179,19 @@ struct InsertTofuBootstrap {
     bootstrapped_at: i64,
 }
 
-#[derive(FromRow)]
-struct DeviceRow {
-    device_id: String,
-    user_id: String,
-    device_name: String,
-    platform: String,
-    status: String,
-    public_identity_json: String,
-    trust_cert_json: Option<String>,
-    sas_code: String,
-    created_at: i64,
-    approved_at: Option<i64>,
-    revoked_at: Option<i64>,
-}
-
-impl TryFrom<DeviceRow> for DeviceRecord {
-    type Error = DbError;
-
-    fn try_from(row: DeviceRow) -> Result<Self, Self::Error> {
-        Ok(Self {
-            device_id: row.device_id,
-            user_id: row.user_id,
-            device_name: row.device_name,
-            platform: row.platform,
-            status: DeviceStatus::parse(&row.status)?,
-            public_identity_json: row.public_identity_json,
-            trust_cert_json: row.trust_cert_json,
-            sas_code: row.sas_code,
-            created_at: row.created_at,
-            approved_at: row.approved_at,
-            revoked_at: row.revoked_at,
-        })
-    }
-}
-
-#[derive(Queryable, SqlParams)]
+#[derive(Filterable, Default)]
 #[table("devices")]
-#[result(DeviceRow)]
-#[where_clause("device_id = :device_id")]
-struct DeviceByIdQuery {
-    device_id: String,
-}
-
-#[derive(Queryable, SqlParams)]
-#[table("devices")]
-#[result(DeviceRow)]
-#[where_clause("user_id = :user_id")]
-#[order_by("created_at ASC")]
-#[limit(100)]
-struct UserDevicesQuery {
-    user_id: String,
-}
-
-#[derive(FromRow)]
-struct DeviceIdRow {
-    #[allow(dead_code)]
-    device_id: String,
-}
-
-#[derive(Queryable, SqlParams)]
-#[table("devices")]
-#[result(DeviceIdRow)]
-#[select("device_id")]
-#[where_clause("device_id = :device_id AND user_id = :user_id AND status = 'trusted'")]
-struct TrustedDeviceQuery {
-    device_id: String,
-    user_id: String,
+#[result(DeviceRecord)]
+#[default_order_by("created_at ASC")]
+struct DeviceFilter {
+    #[filter(op = "eq")]
+    device_id: Option<String>,
+    #[filter(op = "eq")]
+    user_id: Option<String>,
+    #[filter(op = "eq")]
+    status: Option<String>,
+    #[paginate]
+    page: Option<Pagination>,
 }
 
 #[derive(Insertable, SqlParams)]
@@ -274,16 +248,9 @@ struct InsertJwtRevocation {
     expires_at: i64,
 }
 
-#[derive(FromRow)]
-struct ExpiresAtRow {
-    #[allow(dead_code)]
-    expires_at: i64,
-}
-
 #[derive(Queryable, SqlParams)]
 #[table("jwt_revocations")]
-#[result(ExpiresAtRow)]
-#[select("expires_at")]
+#[select("1")]
 #[where_clause("jti = :jti AND expires_at >= :now_ts")]
 struct JtiRevokedQuery {
     jti: String,
@@ -318,37 +285,6 @@ struct ChallengeByIdQuery {
     challenge_id: String,
 }
 
-#[derive(FromRow)]
-struct VaultStateRow {
-    revision: i64,
-    created_at: i64,
-}
-
-#[derive(Queryable, SqlParams)]
-#[table("encrypted_vaults")]
-#[result(VaultStateRow)]
-#[select("revision, created_at")]
-#[where_clause("vault_id = :vault_id AND user_id = :user_id")]
-struct VaultStateQuery {
-    vault_id: String,
-    user_id: String,
-}
-
-#[derive(FromRow)]
-struct VaultRevisionRow {
-    revision: i64,
-}
-
-#[derive(Queryable, SqlParams)]
-#[table("encrypted_vaults")]
-#[result(VaultRevisionRow)]
-#[select("revision")]
-#[where_clause("vault_id = :vault_id AND user_id = :user_id AND deleted_at IS NULL")]
-struct ActiveVaultRevisionQuery {
-    vault_id: String,
-    user_id: String,
-}
-
 #[derive(Updateable, UpdateParams)]
 #[table("encrypted_vaults")]
 #[update("parent_vault_id, revision, vault_blob_json, updated_by_device_id, updated_at, deleted_at")]
@@ -379,42 +315,21 @@ struct SoftDeleteVaultUpdate {
     expected_revision: i64,
 }
 
-#[derive(Queryable, SqlParams)]
-#[table("encrypted_vaults")]
-#[result(EncryptedVaultRecord)]
-#[where_clause("vault_id = :vault_id AND user_id = :user_id")]
-struct VaultLookupQuery {
-    vault_id: String,
-    user_id: String,
-}
-
-#[derive(Filterable)]
+#[derive(Filterable, Default)]
 #[table("encrypted_vaults")]
 #[result(EncryptedVaultRecord)]
 #[default_order_by("updated_at ASC")]
-struct VaultListFilter {
+struct VaultFilter {
+    #[filter(op = "eq")]
+    vault_id: Option<String>,
     #[filter(op = "eq")]
     user_id: String,
     #[filter(op = "gte", column = "updated_at")]
     since_ts: Option<i64>,
+    #[filter(op = "is_null", column = "deleted_at")]
+    only_active: bool,
     #[paginate]
     page: Option<Pagination>,
-}
-
-#[derive(FromRow)]
-struct ChunkOwnerRow {
-    vault_id: String,
-    file_id: String,
-}
-
-#[derive(Queryable, SqlParams)]
-#[table("encrypted_chunks")]
-#[result(ChunkOwnerRow)]
-#[select("vault_id, file_id")]
-#[where_clause("user_id = :user_id AND blob_id = :blob_id")]
-struct ChunkOwnerQuery {
-    user_id: String,
-    blob_id: String,
 }
 
 #[derive(Queryable, SqlParams)]
@@ -440,16 +355,9 @@ struct PruneSeenTransfers {
     now_ts: i64,
 }
 
-#[derive(FromRow)]
-struct TransferIdRow {
-    #[allow(dead_code)]
-    transfer_id: String,
-}
-
 #[derive(Queryable, SqlParams)]
 #[table("seen_transfers")]
-#[result(TransferIdRow)]
-#[select("transfer_id")]
+#[select("1")]
 #[where_clause("user_id = :user_id AND transfer_id = :transfer_id")]
 struct SeenTransferQuery {
     user_id: String,
@@ -464,27 +372,21 @@ struct InsertSeenTransfer {
     expires_at: i64,
 }
 
-#[derive(Queryable, SqlParams)]
+#[derive(Filterable, Default)]
 #[table("transfer_mailbox")]
 #[result(TransferMailboxRecord)]
-#[where_clause("user_id = :user_id AND recipient_device_id = :recipient_device_id AND expires_at >= :now_ts")]
-#[order_by("created_at ASC")]
-#[limit(200)]
-struct ListPendingTransfersQuery {
+#[default_order_by("created_at ASC")]
+struct TransferMailboxFilter {
+    #[filter(op = "eq")]
+    transfer_id: Option<String>,
+    #[filter(op = "eq")]
     user_id: String,
+    #[filter(op = "eq")]
     recipient_device_id: String,
-    now_ts: i64,
-}
-
-#[derive(Queryable, SqlParams)]
-#[table("transfer_mailbox")]
-#[result(TransferMailboxRecord)]
-#[where_clause("transfer_id = :transfer_id AND user_id = :user_id AND recipient_device_id = :recipient_device_id AND expires_at >= :now_ts")]
-struct GetPendingTransferQuery {
-    transfer_id: String,
-    user_id: String,
-    recipient_device_id: String,
-    now_ts: i64,
+    #[filter(op = "gte", column = "expires_at")]
+    min_expires_at: i64,
+    #[paginate]
+    page: Option<Pagination>,
 }
 
 #[derive(Deletable, SqlParams)]
@@ -716,27 +618,30 @@ impl DbStore {
         users: &HashMap<String, String>,
         now_ts: i64,
     ) -> Result<(), DbError> {
-        for (username, password_hash) in users {
-            self.pool
-                .insert(&InsertUser {
-                    username: username.clone(),
-                    password_hash: password_hash.clone(),
-                    created_at: now_ts,
-                    updated_at: now_ts,
-                })
-                .await?;
-        }
+        let batch: Vec<InsertUser> = users
+            .iter()
+            .map(|(username, password_hash)| InsertUser {
+                username: username.clone(),
+                password_hash: password_hash.clone(),
+                created_at: now_ts,
+                updated_at: now_ts,
+            })
+            .collect();
+        self.pool.insert_many(&batch).await?;
         Ok(())
     }
 
     pub async fn get_user_password_hash(&self, username: &str) -> Result<Option<String>, DbError> {
-        Ok(self
+        let rows = self
             .pool
-            .fetch_optional(&UserByNameQuery {
-                username: username.to_string(),
-            })
-            .await?
-            .map(|r| r.password_hash))
+            .select_all(
+                &UserByNameQuery {
+                    username: username.to_string(),
+                },
+                |r| Ok(pg_col!(r, "password_hash")),
+            )
+            .await?;
+        Ok(rows.into_iter().next())
     }
 
     pub async fn count_trusted_devices(&self, user_id: &str) -> Result<i64, DbError> {
@@ -779,24 +684,26 @@ impl DbStore {
     }
 
     pub async fn get_device(&self, device_id: &str) -> Result<Option<DeviceRecord>, DbError> {
-        self.pool
-            .fetch_optional(&DeviceByIdQuery {
-                device_id: device_id.to_string(),
-            })
-            .await?
-            .map(DeviceRecord::try_from)
-            .transpose()
-    }
-
-    pub async fn list_devices_for_user(&self, user_id: &str) -> Result<Vec<DeviceRecord>, DbError> {
-        self.pool
-            .fetch_all(&UserDevicesQuery {
-                user_id: user_id.to_string(),
+        Ok(self
+            .pool
+            .filter(&DeviceFilter {
+                device_id: Some(device_id.to_string()),
+                ..Default::default()
             })
             .await?
             .into_iter()
-            .map(DeviceRecord::try_from)
-            .collect()
+            .next())
+    }
+
+    pub async fn list_devices_for_user(&self, user_id: &str) -> Result<Vec<DeviceRecord>, DbError> {
+        Ok(self
+            .pool
+            .filter(&DeviceFilter {
+                user_id: Some(user_id.to_string()),
+                page: Some(Pagination::new(Some(100), None)),
+                ..Default::default()
+            })
+            .await?)
     }
 
     pub async fn insert_device(&self, rec: &DeviceRecord) -> Result<(), DbError> {
@@ -875,14 +782,16 @@ impl DbStore {
     }
 
     pub async fn is_device_trusted(&self, user_id: &str, device_id: &str) -> Result<bool, DbError> {
-        Ok(self
+        let rows = self
             .pool
-            .fetch_optional(&TrustedDeviceQuery {
-                device_id: device_id.to_string(),
-                user_id: user_id.to_string(),
+            .filter(&DeviceFilter {
+                device_id: Some(device_id.to_string()),
+                user_id: Some(user_id.to_string()),
+                status: Some("trusted".to_string()),
+                ..Default::default()
             })
-            .await?
-            .is_some())
+            .await?;
+        Ok(!rows.is_empty())
     }
 
     pub async fn revoke_jti(&self, jti: &str, expires_at: i64) -> Result<(), DbError> {
@@ -898,14 +807,17 @@ impl DbStore {
     }
 
     pub async fn is_jti_revoked(&self, jti: &str, now_ts: i64) -> Result<bool, DbError> {
-        Ok(self
+        let rows = self
             .pool
-            .fetch_optional(&JtiRevokedQuery {
-                jti: jti.to_string(),
-                now_ts,
-            })
-            .await?
-            .is_some())
+            .select_all(
+                &JtiRevokedQuery {
+                    jti: jti.to_string(),
+                    now_ts,
+                },
+                |_| Ok(()),
+            )
+            .await?;
+        Ok(!rows.is_empty())
     }
 
     pub async fn create_challenge(&self, rec: &AuthChallengeRecord) -> Result<(), DbError> {
@@ -958,11 +870,14 @@ impl DbStore {
     ) -> Result<EncryptedVaultRecord, DbError> {
         let existing = self
             .pool
-            .fetch_optional(&VaultStateQuery {
-                vault_id: rec.vault_id.clone(),
+            .filter(&VaultFilter {
+                vault_id: Some(rec.vault_id.clone()),
                 user_id: rec.user_id.clone(),
+                ..Default::default()
             })
-            .await?;
+            .await?
+            .into_iter()
+            .next();
 
         match existing {
             None => {
@@ -1031,11 +946,14 @@ impl DbStore {
     ) -> Result<Option<EncryptedVaultRecord>, DbError> {
         Ok(self
             .pool
-            .fetch_optional(&VaultLookupQuery {
-                vault_id: vault_id.to_string(),
+            .filter(&VaultFilter {
+                vault_id: Some(vault_id.to_string()),
                 user_id: user_id.to_string(),
+                ..Default::default()
             })
-            .await?)
+            .await?
+            .into_iter()
+            .next())
     }
 
     pub async fn count_user_vaults(&self, user_id: &str) -> Result<i64, DbError> {
@@ -1053,10 +971,11 @@ impl DbStore {
     ) -> Result<Vec<EncryptedVaultRecord>, DbError> {
         Ok(self
             .pool
-            .filter(&VaultListFilter {
+            .filter(&VaultFilter {
                 user_id: user_id.to_string(),
                 since_ts,
                 page: Some(Pagination::new(Some(500), Some(0))),
+                ..Default::default()
             })
             .await?)
     }
@@ -1070,11 +989,15 @@ impl DbStore {
     ) -> Result<Option<i64>, DbError> {
         let Some(row) = self
             .pool
-            .fetch_optional(&ActiveVaultRevisionQuery {
-                vault_id: vault_id.to_string(),
+            .filter(&VaultFilter {
+                vault_id: Some(vault_id.to_string()),
                 user_id: user_id.to_string(),
+                only_active: true,
+                ..Default::default()
             })
             .await?
+            .into_iter()
+            .next()
         else {
             return Ok(None);
         };
@@ -1107,7 +1030,7 @@ impl DbStore {
     pub async fn put_encrypted_chunk(&self, rec: &EncryptedChunkRecord) -> Result<(), DbError> {
         if let Some(existing) = self
             .pool
-            .fetch_optional(&ChunkOwnerQuery {
+            .fetch_optional(&ChunkLookupQuery {
                 user_id: rec.user_id.clone(),
                 blob_id: rec.blob_id.clone(),
             })
@@ -1172,15 +1095,17 @@ impl DbStore {
     ) -> Result<(), DbError> {
         self.prune_expired_transfers(now_ts).await?;
 
-        if self
+        let seen = self
             .pool
-            .fetch_optional(&SeenTransferQuery {
-                user_id: rec.user_id.clone(),
-                transfer_id: rec.transfer_id.clone(),
-            })
-            .await?
-            .is_some()
-        {
+            .select_all(
+                &SeenTransferQuery {
+                    user_id: rec.user_id.clone(),
+                    transfer_id: rec.transfer_id.clone(),
+                },
+                |_| Ok(()),
+            )
+            .await?;
+        if !seen.is_empty() {
             return Err(DbError::Conflict(
                 "Duplicate transfer_id replay rejected".to_string(),
             ));
@@ -1223,10 +1148,12 @@ impl DbStore {
     ) -> Result<Vec<TransferMailboxRecord>, DbError> {
         Ok(self
             .pool
-            .fetch_all(&ListPendingTransfersQuery {
+            .filter(&TransferMailboxFilter {
+                transfer_id: None,
                 user_id: user_id.to_string(),
                 recipient_device_id: recipient_device_id.to_string(),
-                now_ts,
+                min_expires_at: now_ts,
+                page: Some(Pagination::new(Some(200), None)),
             })
             .await?)
     }
@@ -1240,13 +1167,16 @@ impl DbStore {
     ) -> Result<Option<TransferMailboxRecord>, DbError> {
         Ok(self
             .pool
-            .fetch_optional(&GetPendingTransferQuery {
-                transfer_id: transfer_id.to_string(),
+            .filter(&TransferMailboxFilter {
+                transfer_id: Some(transfer_id.to_string()),
                 user_id: user_id.to_string(),
                 recipient_device_id: recipient_device_id.to_string(),
-                now_ts,
+                min_expires_at: now_ts,
+                page: None,
             })
-            .await?)
+            .await?
+            .into_iter()
+            .next())
     }
 
     pub async fn purge_transfer_on_ack(
