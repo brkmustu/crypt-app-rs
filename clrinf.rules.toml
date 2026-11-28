@@ -1,0 +1,19 @@
+# Architectural guardrails for crypt-app-rs (clrinf 0.1.1 experiment)
+
+[events.services]
+key-gate = "services/key-gate"
+vault-relay = "services/vault-relay"
+
+[[forbid]]
+id = "vault-core-no-infra"
+scope = "imports"
+paths = ["crates/vault-core/src", "crates/shared-protocol/src"]
+pattern = "parsql|sqlx|actix_web|iggy"
+reason = "Zero-knowledge cryptographic core and shared wire DTOs must stay free of database, HTTP, and broker dependencies"
+
+[[forbid]]
+id = "services-no-direct-sql"
+scope = "imports"
+paths = ["services/key-gate/src", "services/vault-relay/src", "services/jwt-validator/src"]
+pattern = "sqlx|tokio_postgres|rusqlite"
+reason = "Services must access persistence strictly through shared-db and parsql abstractions"

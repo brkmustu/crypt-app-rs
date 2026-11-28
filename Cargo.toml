@@ -54,7 +54,9 @@ actix-ws = "0.3"
 futures-util = "0.3"
 tokio = { version = "1.43", features = ["rt-multi-thread", "macros", "sync", "time", "signal", "fs"] }
 iggy = "0.12"
-sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres"] }
+parsql = { version = "0.6.0", registry = "local" }
+clrinf-core = { version = "0.1.1", registry = "local" }
+async-trait = "0.1"
 
 # Serialization, errors & observability
 serde = { version = "1.0", features = ["derive"] }

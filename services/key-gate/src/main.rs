@@ -7,15 +7,18 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use actix_web::cookie::{Cookie, SameSite, time::Duration as CookieDuration};
-use actix_web::{App, HttpResponse, HttpServer, get, post, web};
+use actix_web::{App, HttpResponse, HttpServer, get, http::StatusCode, post, web};
 use argon2::Argon2;
 use argon2::password_hash::phc::PasswordHash;
 use argon2::password_hash::{PasswordHasher, PasswordVerifier};
+use async_trait::async_trait;
 use backend::{KeyStore, PublicKeyMetadata};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
+use clrinf_core::{BusinessRule, RulePipeline, RuleResult};
 use serde::{Deserialize, Serialize};
 use shared_auth::{
-    AuthenticatedUser, JwtIssuer, JwtVerifier, RevocationStore, generate_ed25519_keypair_pem,
+    ApiError, ApiResult, AuthenticatedUser, JwtIssuer, JwtVerifier, RevocationStore,
+    ctx_for_user, generate_ed25519_keypair_pem,
 };
 use shared_db::{AuthChallengeRecord, DbError, DbStore, DeviceRecord, DeviceStatus};
 use shared_protocol::SESSION_COOKIE_NAME;
@@ -122,59 +125,128 @@ struct DeviceListEntry {
     revoked_at: Option<i64>,
 }
 
-fn error_json(status: actix_web::http::StatusCode, code: &str, msg: &str) -> HttpResponse {
-    HttpResponse::build(status).json(serde_json::json!({
-        "error": msg,
-        "code": code,
-    }))
+fn db_unavailable(context: &str, err: impl std::fmt::Display) -> ApiError {
+    error!("{context}: {err}");
+    ApiError::service_unavailable("DB_UNAVAILABLE", "Database unavailable")
 }
 
-async fn ensure_active_session(
-    user: &AuthenticatedUser,
-    state: &AppState,
-) -> Result<(), Box<HttpResponse>> {
+fn require_db<'a>(db: &'a Option<DbStore>, feature: &str) -> ApiResult<&'a DbStore> {
+    db.as_ref().ok_or_else(|| {
+        ApiError::service_unavailable("DB_REQUIRED", format!("{feature} requires ScramDB configuration"))
+    })
+}
+
+struct RegisterDeviceInput<'a> {
+    device_name: &'a str,
+    platform: &'a str,
+    public_identity: &'a DevicePublicIdentity,
+}
+
+struct DeviceMetadataRule;
+
+#[async_trait]
+impl<'a> BusinessRule<RegisterDeviceInput<'a>> for DeviceMetadataRule {
+    fn priority(&self) -> i32 {
+        10
+    }
+
+    async fn evaluate(
+        &self,
+        input: &RegisterDeviceInput<'a>,
+        _ctx: &clrinf_core::RequestContext,
+    ) -> RuleResult {
+        if input.device_name.is_empty()
+            || input.device_name.len() > 64
+            || !matches!(input.platform, "web" | "android" | "ios" | "desktop")
+        {
+            RuleResult::failed("INVALID_DEVICE_REQUEST", "Invalid device_name or platform")
+        } else {
+            RuleResult::success()
+        }
+    }
+}
+
+struct DeviceCryptoConsistencyRule;
+
+#[async_trait]
+impl<'a> BusinessRule<RegisterDeviceInput<'a>> for DeviceCryptoConsistencyRule {
+    fn priority(&self) -> i32 {
+        20
+    }
+
+    async fn evaluate(
+        &self,
+        input: &RegisterDeviceInput<'a>,
+        _ctx: &clrinf_core::RequestContext,
+    ) -> RuleResult {
+        if input.public_identity.verify_self_consistency().is_err() {
+            RuleResult::failed(
+                "INVALID_PUBLIC_IDENTITY",
+                "Device public identity failed cryptographic self-consistency",
+            )
+        } else {
+            RuleResult::success()
+        }
+    }
+}
+
+struct PopVerifyInput<'a> {
+    username: &'a str,
+    device_id: &'a str,
+    challenge_id: &'a str,
+    signature_b64: &'a str,
+}
+
+struct PopFieldsRule;
+
+#[async_trait]
+impl<'a> BusinessRule<PopVerifyInput<'a>> for PopFieldsRule {
+    fn priority(&self) -> i32 {
+        10
+    }
+
+    async fn evaluate(
+        &self,
+        input: &PopVerifyInput<'a>,
+        _ctx: &clrinf_core::RequestContext,
+    ) -> RuleResult {
+        if input.username.is_empty()
+            || input.device_id.is_empty()
+            || input.challenge_id.is_empty()
+            || input.signature_b64.is_empty()
+            || input.username.len() > 128
+            || input.device_id.len() > 128
+            || input.challenge_id.len() > 128
+            || input.signature_b64.len() > 256
+        {
+            RuleResult::failed("INVALID_CREDENTIALS", "Device authentication failed")
+        } else {
+            RuleResult::success()
+        }
+    }
+}
+
+async fn ensure_active_session(user: &AuthenticatedUser, state: &AppState) -> ApiResult<()> {
     let Some(db) = &state.db else {
         return Ok(());
     };
 
     let now = chrono::Utc::now().timestamp();
-    match db.is_jti_revoked(&user.session_id, now).await {
-        Ok(true) => {
-            return Err(Box::new(error_json(
-                actix_web::http::StatusCode::UNAUTHORIZED,
-                "TOKEN_REVOKED",
-                "Token has been revoked",
-            )));
-        }
-        Err(err) => {
-            error!("ScramDB revocation lookup failed: {err}");
-            return Err(Box::new(error_json(
-                actix_web::http::StatusCode::SERVICE_UNAVAILABLE,
-                "DB_UNAVAILABLE",
-                "Database unavailable",
-            )));
-        }
-        Ok(false) => {}
+    if db
+        .is_jti_revoked(&user.session_id, now)
+        .await
+        .map_err(|e| db_unavailable("ScramDB revocation lookup failed", e))?
+    {
+        return Err(ApiError::unauthorized("TOKEN_REVOKED", "Token has been revoked"));
     }
 
     if let Some(device_id) = &user.device_id {
-        match db.is_device_trusted(&user.user_id, device_id).await {
-            Ok(true) => {}
-            Ok(false) => {
-                return Err(Box::new(error_json(
-                    actix_web::http::StatusCode::UNAUTHORIZED,
-                    "DEVICE_UNTRUSTED",
-                    "Device is not trusted",
-                )));
-            }
-            Err(err) => {
-                error!("ScramDB device lookup failed: {err}");
-                return Err(Box::new(error_json(
-                    actix_web::http::StatusCode::SERVICE_UNAVAILABLE,
-                    "DB_UNAVAILABLE",
-                    "Database unavailable",
-                )));
-            }
+        let trusted = db
+            .is_device_trusted(&user.user_id, device_id)
+            .await
+            .map_err(|e| db_unavailable("ScramDB device lookup failed", e))?;
+        if !trusted {
+            return Err(ApiError::unauthorized("DEVICE_UNTRUSTED", "Device is not trusted"));
         }
     }
 
@@ -192,10 +264,7 @@ fn build_session_cookie(token: &str, cookie_secure: bool, ttl_secs: i64) -> Cook
 }
 
 #[post("/login")]
-async fn login(
-    req: web::Json<LoginRequest>,
-    state: web::Data<AppState>,
-) -> HttpResponse {
+async fn login(req: web::Json<LoginRequest>, state: web::Data<AppState>) -> ApiResult<HttpResponse> {
     let mut payload = req.into_inner();
     let username = payload.username.trim().to_string();
     let password = Zeroizing::new(std::mem::take(&mut payload.password));
@@ -205,40 +274,26 @@ async fn login(
         || username.len() > 128
         || password.len() > MAX_PASSWORD_BYTES
     {
-        return error_json(
-            actix_web::http::StatusCode::UNAUTHORIZED,
-            "INVALID_CREDENTIALS",
-            "Invalid credentials",
-        );
+        return Err(ApiError::unauthorized("INVALID_CREDENTIALS", "Invalid credentials"));
     }
 
-    let Ok(_permit) = tokio::time::timeout(
+    let _permit = tokio::time::timeout(
         Duration::from_secs(2),
         Arc::clone(&state.argon2_permits).acquire_owned(),
     )
     .await
     .map_err(|_| ())
-    .and_then(|res| res.map_err(|_| ())) else {
+    .and_then(|res| res.map_err(|_| ()))
+    .map_err(|()| {
         warn!("Login rate limited due to Argon2id concurrency saturation");
-        return error_json(
-            actix_web::http::StatusCode::TOO_MANY_REQUESTS,
-            "RATE_LIMITED",
-            "Too many concurrent login requests",
-        );
-    };
+        ApiError::too_many_requests("RATE_LIMITED", "Too many concurrent login requests")
+    })?;
 
     let stored_hash_opt = if let Some(db) = &state.db {
-        match db.get_user_password_hash(&username).await {
-            Ok(found) => found,
-            Err(err) => {
-                error!("ScramDB user lookup failed: {err}");
-                return error_json(
-                    actix_web::http::StatusCode::SERVICE_UNAVAILABLE,
-                    "DB_UNAVAILABLE",
-                    "Authentication store unavailable",
-                );
-            }
-        }
+        db.get_user_password_hash(&username).await.map_err(|err| {
+            error!("ScramDB user lookup failed: {err}");
+            ApiError::service_unavailable("DB_UNAVAILABLE", "Authentication store unavailable")
+        })?
     } else {
         state.users.get(&username).cloned()
     };
@@ -256,33 +311,20 @@ async fn login(
     })
     .await;
 
-    let password_ok = matches!(verify_result, Ok(true)) && user_found;
-    if !password_ok {
+    if !matches!(verify_result, Ok(true)) || !user_found {
         warn!(username = ?username, "Failed login attempt");
-        return error_json(
-            actix_web::http::StatusCode::UNAUTHORIZED,
-            "INVALID_CREDENTIALS",
-            "Invalid credentials",
-        );
+        return Err(ApiError::unauthorized("INVALID_CREDENTIALS", "Invalid credentials"));
     }
 
     // Security invariant: password-only login ALWAYS mints a deviceless JWT (`device_id: None`).
     // Device-bound JWTs require Ed25519 Proof-of-Possession via `/device-auth/verify`.
-    let Ok((token, claims)) = state.issuer.issue(&username) else {
+    let (token, claims) = state.issuer.issue(&username).map_err(|_| {
         error!("Failed to sign JWT");
-        return error_json(
-            actix_web::http::StatusCode::INTERNAL_SERVER_ERROR,
-            "AUTH_ERROR",
-            "Authentication service error",
-        );
-    };
+        ApiError::internal("AUTH_ERROR", "Authentication service error")
+    })?;
 
     let cookie = build_session_cookie(token.as_str(), state.cookie_secure, state.issuer.ttl_secs());
-    let access_token = if payload.include_token == Some(true) {
-        Some(token.to_string())
-    } else {
-        None
-    };
+    let access_token = (payload.include_token == Some(true)).then(|| token.to_string());
 
     info!(
         username = ?username,
@@ -290,7 +332,7 @@ async fn login(
         "User authenticated (password session)"
     );
 
-    HttpResponse::Ok()
+    Ok(HttpResponse::Ok()
         .insert_header(("Cache-Control", "no-store"))
         .insert_header(("Pragma", "no-cache"))
         .cookie(cookie)
@@ -301,56 +343,46 @@ async fn login(
             suite: state.key_meta.suite.clone(),
             device_id: None,
             access_token,
-        })
+        }))
 }
 
 #[post("/logout")]
-async fn logout(user: AuthenticatedUser, state: web::Data<AppState>) -> HttpResponse {
-    if let Err(resp) = ensure_active_session(&user, &state).await {
-        return *resp;
-    }
+async fn logout(user: AuthenticatedUser, state: web::Data<AppState>) -> ApiResult<HttpResponse> {
+    ensure_active_session(&user, &state).await?;
 
     if let Some(db) = &state.db {
-        if let Err(err) = db.revoke_jti(&user.session_id, user.claims.exp).await {
-            error!(session_id = %user.session_id, "Failed to persist ScramDB revocation: {err}");
-            return error_json(
-                actix_web::http::StatusCode::INTERNAL_SERVER_ERROR,
-                "LOGOUT_ERROR",
-                "Logout failed",
-            );
-        }
+        db.revoke_jti(&user.session_id, user.claims.exp)
+            .await
+            .map_err(|err| {
+                error!(session_id = %user.session_id, "Failed to persist ScramDB revocation: {err}");
+                ApiError::internal("LOGOUT_ERROR", "Logout failed")
+            })?;
     }
 
     if let Some(revocations) = &state.revocations {
-        if let Err(err) = revocations.revoke(&user.session_id, user.claims.exp) {
-            error!(session_id = %user.session_id, "Failed to persist file revocation: {err}");
-            return error_json(
-                actix_web::http::StatusCode::INTERNAL_SERVER_ERROR,
-                "LOGOUT_ERROR",
-                "Logout failed",
-            );
-        }
+        revocations
+            .revoke(&user.session_id, user.claims.exp)
+            .map_err(|err| {
+                error!(session_id = %user.session_id, "Failed to persist file revocation: {err}");
+                ApiError::internal("LOGOUT_ERROR", "Logout failed")
+            })?;
     }
 
     let cookie = build_session_cookie("", state.cookie_secure, 0);
     info!(username = %user.user_id, session_id = %user.session_id, "User logged out");
 
-    HttpResponse::Ok()
+    Ok(HttpResponse::Ok()
         .insert_header(("Cache-Control", "no-store"))
         .insert_header(("Pragma", "no-cache"))
         .cookie(cookie)
-        .json(serde_json::json!({
-            "status": "logged_out"
-        }))
+        .json(serde_json::json!({ "status": "logged_out" })))
 }
 
 #[get("/me")]
-async fn me(user: AuthenticatedUser, state: web::Data<AppState>) -> HttpResponse {
-    if let Err(resp) = ensure_active_session(&user, &state).await {
-        return *resp;
-    }
+async fn me(user: AuthenticatedUser, state: web::Data<AppState>) -> ApiResult<HttpResponse> {
+    ensure_active_session(&user, &state).await?;
 
-    HttpResponse::Ok()
+    Ok(HttpResponse::Ok()
         .insert_header(("Cache-Control", "no-store"))
         .insert_header(("Pragma", "no-cache"))
         .json(serde_json::json!({
@@ -360,7 +392,7 @@ async fn me(user: AuthenticatedUser, state: web::Data<AppState>) -> HttpResponse
             "active_key_id": state.key_meta.active_key_id,
             "available_key_ids": state.key_meta.available_key_ids,
             "suite": state.key_meta.suite,
-        }))
+        })))
 }
 
 #[post("/devices/register")]
@@ -368,125 +400,78 @@ async fn register_device(
     user: AuthenticatedUser,
     req: web::Json<RegisterDeviceRequest>,
     state: web::Data<AppState>,
-) -> HttpResponse {
-    if let Err(resp) = ensure_active_session(&user, &state).await {
-        return *resp;
-    }
-
-    let Some(db) = &state.db else {
-        return error_json(
-            actix_web::http::StatusCode::SERVICE_UNAVAILABLE,
-            "DB_REQUIRED",
-            "Device registry requires ScramDB configuration",
-        );
-    };
+) -> ApiResult<HttpResponse> {
+    ensure_active_session(&user, &state).await?;
+    let db = require_db(&state.db, "Device registry")?;
 
     let device_name = req.device_name.trim().to_string();
     let platform = req.platform.trim().to_ascii_lowercase();
-    if device_name.is_empty()
-        || device_name.len() > 64
-        || !matches!(platform.as_str(), "web" | "android" | "ios" | "desktop")
-    {
-        return error_json(
-            actix_web::http::StatusCode::BAD_REQUEST,
-            "INVALID_DEVICE_REQUEST",
-            "Invalid device_name or platform",
-        );
-    }
+    let ctx = ctx_for_user(&user.user_id);
 
-    if req.public_identity.verify_self_consistency().is_err() {
-        return error_json(
-            actix_web::http::StatusCode::BAD_REQUEST,
-            "INVALID_PUBLIC_IDENTITY",
-            "Device public identity failed cryptographic self-consistency",
-        );
-    }
+    RulePipeline::new()
+        .add_rule(DeviceMetadataRule)
+        .add_rule(DeviceCryptoConsistencyRule)
+        .evaluate(
+            &RegisterDeviceInput {
+                device_name: &device_name,
+                platform: &platform,
+                public_identity: &req.public_identity,
+            },
+            &ctx,
+        )
+        .await?;
 
-    let Ok(sas_code) = req.public_identity.sas_code(&user.user_id) else {
-        return error_json(
-            actix_web::http::StatusCode::BAD_REQUEST,
-            "INVALID_PUBLIC_IDENTITY",
-            "Failed to derive SAS verification code",
-        );
-    };
+    let sas_code = req
+        .public_identity
+        .sas_code(&user.user_id)
+        .map_err(|_| ApiError::bad_request("INVALID_PUBLIC_IDENTITY", "Failed to derive SAS verification code"))?;
 
-    let device_count = match db.count_all_devices(&user.user_id).await {
-        Ok(cnt) => cnt,
-        Err(err) => {
-            error!("ScramDB count_all_devices failed: {err}");
-            return error_json(
-                actix_web::http::StatusCode::SERVICE_UNAVAILABLE,
-                "DB_UNAVAILABLE",
-                "Database unavailable",
-            );
-        }
-    };
+    let device_count = db
+        .count_all_devices(&user.user_id)
+        .await
+        .map_err(|e| db_unavailable("ScramDB count_all_devices failed", e))?;
     if device_count >= MAX_DEVICES_PER_USER {
-        return error_json(
-            actix_web::http::StatusCode::TOO_MANY_REQUESTS,
+        return Err(ApiError::too_many_requests(
             "DEVICE_LIMIT_EXCEEDED",
             "Maximum registered devices per user reached",
-        );
+        ));
     }
 
     let now = chrono::Utc::now().timestamp();
     let allow_tofu = if device_count == 0 {
-        match db
-            .claim_tofu_bootstrap(&user.user_id, &req.public_identity.device_id, now)
+        db.claim_tofu_bootstrap(&user.user_id, &req.public_identity.device_id, now)
             .await
-        {
-            Ok(claimed) => claimed,
-            Err(err) => {
-                error!("ScramDB claim_tofu_bootstrap failed: {err}");
-                return error_json(
-                    actix_web::http::StatusCode::SERVICE_UNAVAILABLE,
-                    "DB_UNAVAILABLE",
-                    "Database unavailable",
-                );
-            }
-        }
+            .map_err(|e| db_unavailable("ScramDB claim_tofu_bootstrap failed", e))?
     } else {
         false
     };
 
     let (status, trust_cert_json, approved_at) = if allow_tofu {
-        let Some(cert) = &req.self_trust_cert else {
-            return error_json(
-                actix_web::http::StatusCode::BAD_REQUEST,
+        let cert = req.self_trust_cert.as_ref().ok_or_else(|| {
+            ApiError::bad_request(
                 "SELF_CERT_REQUIRED",
                 "First device bootstrap requires a valid self-signed trust certificate",
-            );
-        };
+            )
+        })?;
         if cert.issuer_device_id != req.public_identity.device_id
             || cert.subject != req.public_identity
             || cert.expires_at.saturating_sub(cert.issued_at) > MAX_TRUST_CERT_TTL_SECS
             || verify_trust_cert(cert, &req.public_identity, &user.user_id, now).is_err()
         {
-            return error_json(
-                actix_web::http::StatusCode::BAD_REQUEST,
+            return Err(ApiError::bad_request(
                 "INVALID_TRUST_CERT",
                 "Invalid self-signed device trust certificate",
-            );
+            ));
         }
-        let Ok(cert_json) = serde_json::to_string(cert) else {
-            return error_json(
-                actix_web::http::StatusCode::BAD_REQUEST,
-                "INVALID_TRUST_CERT",
-                "Failed to serialize trust certificate",
-            );
-        };
+        let cert_json = serde_json::to_string(cert)
+            .map_err(|_| ApiError::bad_request("INVALID_TRUST_CERT", "Failed to serialize trust certificate"))?;
         (DeviceStatus::Trusted, Some(cert_json), Some(now))
     } else {
         (DeviceStatus::Pending, None, None)
     };
 
-    let Ok(public_identity_json) = serde_json::to_string(&req.public_identity) else {
-        return error_json(
-            actix_web::http::StatusCode::BAD_REQUEST,
-            "INVALID_PUBLIC_IDENTITY",
-            "Failed to serialize public identity",
-        );
-    };
+    let public_identity_json = serde_json::to_string(&req.public_identity)
+        .map_err(|_| ApiError::bad_request("INVALID_PUBLIC_IDENTITY", "Failed to serialize public identity"))?;
 
     let rec = DeviceRecord {
         device_id: req.public_identity.device_id.clone(),
@@ -502,63 +487,38 @@ async fn register_device(
         revoked_at: None,
     };
 
-    match db.insert_device(&rec).await {
-        Ok(()) => {
-            info!(
-                user_id = %user.user_id,
-                device_id = %rec.device_id,
-                status = %rec.status.as_str(),
-                "Registered client device"
-            );
-            HttpResponse::Created().json(serde_json::json!({
-                "device_id": rec.device_id,
-                "status": rec.status,
-                "sas_code": sas_code,
-                "qr_pairing_payload": {
-                    "user_id": user.user_id,
-                    "public_identity": req.public_identity,
-                    "sas_code": rec.sas_code,
-                }
-            }))
+    db.insert_device(&rec).await.map_err(|err| match err {
+        DbError::Conflict(msg) => ApiError::conflict("DEVICE_EXISTS", msg),
+        other => db_unavailable("ScramDB insert_device failed", other),
+    })?;
+
+    info!(
+        user_id = %user.user_id,
+        device_id = %rec.device_id,
+        status = %rec.status.as_str(),
+        "Registered client device"
+    );
+    Ok(HttpResponse::Created().json(serde_json::json!({
+        "device_id": rec.device_id,
+        "status": rec.status,
+        "sas_code": sas_code,
+        "qr_pairing_payload": {
+            "user_id": user.user_id,
+            "public_identity": req.public_identity,
+            "sas_code": rec.sas_code,
         }
-        Err(DbError::Conflict(msg)) => {
-            error_json(actix_web::http::StatusCode::CONFLICT, "DEVICE_EXISTS", &msg)
-        }
-        Err(err) => {
-            error!("ScramDB insert_device failed: {err}");
-            error_json(
-                actix_web::http::StatusCode::SERVICE_UNAVAILABLE,
-                "DB_UNAVAILABLE",
-                "Database unavailable",
-            )
-        }
-    }
+    })))
 }
 
 #[get("/devices")]
-async fn list_devices(user: AuthenticatedUser, state: web::Data<AppState>) -> HttpResponse {
-    if let Err(resp) = ensure_active_session(&user, &state).await {
-        return *resp;
-    }
-    let Some(db) = &state.db else {
-        return error_json(
-            actix_web::http::StatusCode::SERVICE_UNAVAILABLE,
-            "DB_REQUIRED",
-            "Device registry requires ScramDB configuration",
-        );
-    };
+async fn list_devices(user: AuthenticatedUser, state: web::Data<AppState>) -> ApiResult<HttpResponse> {
+    ensure_active_session(&user, &state).await?;
+    let db = require_db(&state.db, "Device registry")?;
 
-    let records = match db.list_devices_for_user(&user.user_id).await {
-        Ok(list) => list,
-        Err(err) => {
-            error!("ScramDB list_devices_for_user failed: {err}");
-            return error_json(
-                actix_web::http::StatusCode::SERVICE_UNAVAILABLE,
-                "DB_UNAVAILABLE",
-                "Database unavailable",
-            );
-        }
-    };
+    let records = db
+        .list_devices_for_user(&user.user_id)
+        .await
+        .map_err(|e| db_unavailable("ScramDB list_devices_for_user failed", e))?;
 
     let mut entries = Vec::with_capacity(records.len());
     for rec in records {
@@ -584,7 +544,7 @@ async fn list_devices(user: AuthenticatedUser, state: web::Data<AppState>) -> Ht
         });
     }
 
-    HttpResponse::Ok().json(serde_json::json!({ "devices": entries }))
+    Ok(HttpResponse::Ok().json(serde_json::json!({ "devices": entries })))
 }
 
 #[post("/devices/approve")]
@@ -592,168 +552,89 @@ async fn approve_device(
     user: AuthenticatedUser,
     req: web::Json<ApproveDeviceRequest>,
     state: web::Data<AppState>,
-) -> HttpResponse {
-    if let Err(resp) = ensure_active_session(&user, &state).await {
-        return *resp;
-    }
-    let Some(db) = &state.db else {
-        return error_json(
-            actix_web::http::StatusCode::SERVICE_UNAVAILABLE,
-            "DB_REQUIRED",
-            "Device registry requires ScramDB configuration",
-        );
-    };
+) -> ApiResult<HttpResponse> {
+    ensure_active_session(&user, &state).await?;
+    let db = require_db(&state.db, "Device registry")?;
 
-    let Some(caller_device_id) = user.device_id.as_deref() else {
-        return error_json(
-            actix_web::http::StatusCode::FORBIDDEN,
+    let caller_device_id = user.device_id.as_deref().ok_or_else(|| {
+        ApiError::forbidden(
             "TRUSTED_DEVICE_REQUIRED",
             "Approving a new device requires an active trusted-device session",
-        );
-    };
+        )
+    })?;
 
     let caller_record = match db.get_device(caller_device_id).await {
         Ok(Some(rec)) if rec.user_id == user.user_id && rec.status == DeviceStatus::Trusted => rec,
-        Ok(_) => {
-            return error_json(
-                actix_web::http::StatusCode::FORBIDDEN,
-                "TRUSTED_DEVICE_REQUIRED",
-                "Caller device is not trusted",
-            );
-        }
-        Err(err) => {
-            error!("ScramDB get_device (caller) failed: {err}");
-            return error_json(
-                actix_web::http::StatusCode::SERVICE_UNAVAILABLE,
-                "DB_UNAVAILABLE",
-                "Database unavailable",
-            );
-        }
+        Ok(_) => return Err(ApiError::forbidden("TRUSTED_DEVICE_REQUIRED", "Caller device is not trusted")),
+        Err(err) => return Err(db_unavailable("ScramDB get_device (caller) failed", err)),
     };
 
     if req.trust_cert.issuer_device_id != caller_device_id
         || req.trust_cert.subject.device_id == caller_device_id
     {
-        return error_json(
-            actix_web::http::StatusCode::BAD_REQUEST,
+        return Err(ApiError::bad_request(
             "INVALID_TRUST_CERT",
             "Trust certificate issuer must match caller trusted device",
-        );
+        ));
     }
 
-    let Ok(caller_pub) =
-        serde_json::from_str::<DevicePublicIdentity>(&caller_record.public_identity_json)
-    else {
-        return error_json(
-            actix_web::http::StatusCode::INTERNAL_SERVER_ERROR,
-            "CORRUPT_DEVICE_RECORD",
-            "Stored caller device record invalid",
-        );
-    };
+    let caller_pub: DevicePublicIdentity = serde_json::from_str(&caller_record.public_identity_json)
+        .map_err(|_| ApiError::internal("CORRUPT_DEVICE_RECORD", "Stored caller device record invalid"))?;
 
     let target_device_id = &req.trust_cert.subject.device_id;
-    let target_record = match db.get_device(target_device_id).await {
-        Ok(Some(rec)) => rec,
-        Ok(None) => {
-            return error_json(
-                actix_web::http::StatusCode::NOT_FOUND,
-                "DEVICE_NOT_FOUND",
-                "Target device not found",
-            );
-        }
-        Err(err) => {
-            error!("ScramDB get_device (target) failed: {err}");
-            return error_json(
-                actix_web::http::StatusCode::SERVICE_UNAVAILABLE,
-                "DB_UNAVAILABLE",
-                "Database unavailable",
-            );
-        }
-    };
+    let target_record = db
+        .get_device(target_device_id)
+        .await
+        .map_err(|e| db_unavailable("ScramDB get_device (target) failed", e))?
+        .filter(|rec| rec.user_id == user.user_id)
+        .ok_or_else(|| ApiError::not_found("DEVICE_NOT_FOUND", "Target device not found"))?;
 
-    if target_record.user_id != user.user_id {
-        return error_json(
-            actix_web::http::StatusCode::NOT_FOUND,
-            "DEVICE_NOT_FOUND",
-            "Target device not found",
-        );
-    }
     if target_record.status != DeviceStatus::Pending {
-        return error_json(
-            actix_web::http::StatusCode::CONFLICT,
-            "DEVICE_NOT_PENDING",
-            "Target device is not in pending state",
-        );
+        return Err(ApiError::conflict("DEVICE_NOT_PENDING", "Target device is not in pending state"));
     }
 
-    let Ok(target_pub) =
-        serde_json::from_str::<DevicePublicIdentity>(&target_record.public_identity_json)
-    else {
-        return error_json(
-            actix_web::http::StatusCode::INTERNAL_SERVER_ERROR,
-            "CORRUPT_DEVICE_RECORD",
-            "Stored target device record invalid",
-        );
-    };
+    let target_pub: DevicePublicIdentity = serde_json::from_str(&target_record.public_identity_json)
+        .map_err(|_| ApiError::internal("CORRUPT_DEVICE_RECORD", "Stored target device record invalid"))?;
 
     if target_pub != req.trust_cert.subject {
-        return error_json(
-            actix_web::http::StatusCode::BAD_REQUEST,
+        return Err(ApiError::bad_request(
             "SUBJECT_MISMATCH",
             "Certificate subject does not match registered device keys",
-        );
+        ));
     }
 
     let now = chrono::Utc::now().timestamp();
     if req.trust_cert.expires_at.saturating_sub(req.trust_cert.issued_at) > MAX_TRUST_CERT_TTL_SECS
         || verify_trust_cert(&req.trust_cert, &caller_pub, &user.user_id, now).is_err()
     {
-        return error_json(
-            actix_web::http::StatusCode::BAD_REQUEST,
+        return Err(ApiError::bad_request(
             "INVALID_TRUST_CERT",
             "Device trust certificate signature or timestamp invalid",
-        );
+        ));
     }
 
-    let Ok(cert_json) = serde_json::to_string(&req.trust_cert) else {
-        return error_json(
-            actix_web::http::StatusCode::BAD_REQUEST,
-            "INVALID_TRUST_CERT",
-            "Failed to serialize trust certificate",
-        );
-    };
+    let cert_json = serde_json::to_string(&req.trust_cert)
+        .map_err(|_| ApiError::bad_request("INVALID_TRUST_CERT", "Failed to serialize trust certificate"))?;
 
-    match db
+    let approved = db
         .approve_device(&user.user_id, target_device_id, &cert_json, now)
         .await
-    {
-        Ok(true) => {
-            info!(
-                user_id = %user.user_id,
-                issuer_device_id = %caller_device_id,
-                approved_device_id = %target_device_id,
-                "Approved pending client device via DeviceTrustCert"
-            );
-            HttpResponse::Ok().json(serde_json::json!({
-                "device_id": target_device_id,
-                "status": "trusted",
-                "approved_at": now
-            }))
-        }
-        Ok(false) => error_json(
-            actix_web::http::StatusCode::CONFLICT,
-            "DEVICE_NOT_PENDING",
-            "Target device status changed concurrently",
-        ),
-        Err(err) => {
-            error!("ScramDB approve_device failed: {err}");
-            error_json(
-                actix_web::http::StatusCode::SERVICE_UNAVAILABLE,
-                "DB_UNAVAILABLE",
-                "Database unavailable",
-            )
-        }
+        .map_err(|e| db_unavailable("ScramDB approve_device failed", e))?;
+    if !approved {
+        return Err(ApiError::conflict("DEVICE_NOT_PENDING", "Target device status changed concurrently"));
     }
+
+    info!(
+        user_id = %user.user_id,
+        issuer_device_id = %caller_device_id,
+        approved_device_id = %target_device_id,
+        "Approved pending client device via DeviceTrustCert"
+    );
+    Ok(HttpResponse::Ok().json(serde_json::json!({
+        "device_id": target_device_id,
+        "status": "trusted",
+        "approved_at": now
+    })))
 }
 
 #[post("/devices/{device_id}/revoke")]
@@ -761,128 +642,70 @@ async fn revoke_device_endpoint(
     user: AuthenticatedUser,
     path: web::Path<String>,
     state: web::Data<AppState>,
-) -> HttpResponse {
-    if let Err(resp) = ensure_active_session(&user, &state).await {
-        return *resp;
-    }
-    let Some(caller_device_id) = user.device_id.as_deref() else {
-        return error_json(
-            actix_web::http::StatusCode::FORBIDDEN,
+) -> ApiResult<HttpResponse> {
+    ensure_active_session(&user, &state).await?;
+    let caller_device_id = user.device_id.as_deref().ok_or_else(|| {
+        ApiError::forbidden(
             "DEVICE_TOKEN_REQUIRED",
             "Revoking a device requires an active trusted-device PoP session",
-        );
-    };
-    let Some(db) = &state.db else {
-        return error_json(
-            actix_web::http::StatusCode::SERVICE_UNAVAILABLE,
-            "DB_REQUIRED",
-            "Device registry requires ScramDB configuration",
-        );
-    };
-    match db.is_device_trusted(&user.user_id, caller_device_id).await {
-        Ok(true) => {}
-        Ok(false) => {
-            return error_json(
-                actix_web::http::StatusCode::UNAUTHORIZED,
-                "DEVICE_UNTRUSTED",
-                "Caller device is not trusted",
-            );
-        }
-        Err(err) => {
-            error!("ScramDB is_device_trusted failed on revoke: {err}");
-            return error_json(
-                actix_web::http::StatusCode::SERVICE_UNAVAILABLE,
-                "DB_UNAVAILABLE",
-                "Database unavailable",
-            );
-        }
+        )
+    })?;
+    let db = require_db(&state.db, "Device registry")?;
+
+    let trusted = db
+        .is_device_trusted(&user.user_id, caller_device_id)
+        .await
+        .map_err(|e| db_unavailable("ScramDB is_device_trusted failed on revoke", e))?;
+    if !trusted {
+        return Err(ApiError::unauthorized("DEVICE_UNTRUSTED", "Caller device is not trusted"));
     }
 
     let target_device_id = path.into_inner();
     let now = chrono::Utc::now().timestamp();
-    match db.revoke_device(&user.user_id, &target_device_id, now).await {
-        Ok(true) => {
-            info!(
-                user_id = %user.user_id,
-                revoked_device_id = %target_device_id,
-                "Revoked client device"
-            );
-            HttpResponse::Ok().json(serde_json::json!({
-                "device_id": target_device_id,
-                "status": "revoked",
-                "revoked_at": now
-            }))
-        }
-        Ok(false) => error_json(
-            actix_web::http::StatusCode::NOT_FOUND,
-            "DEVICE_NOT_FOUND",
-            "Active device not found",
-        ),
-        Err(err) => {
-            error!("ScramDB revoke_device failed: {err}");
-            error_json(
-                actix_web::http::StatusCode::SERVICE_UNAVAILABLE,
-                "DB_UNAVAILABLE",
-                "Database unavailable",
-            )
-        }
+    let revoked = db
+        .revoke_device(&user.user_id, &target_device_id, now)
+        .await
+        .map_err(|e| db_unavailable("ScramDB revoke_device failed", e))?;
+    if !revoked {
+        return Err(ApiError::not_found("DEVICE_NOT_FOUND", "Active device not found"));
     }
+
+    info!(
+        user_id = %user.user_id,
+        revoked_device_id = %target_device_id,
+        "Revoked client device"
+    );
+    Ok(HttpResponse::Ok().json(serde_json::json!({
+        "device_id": target_device_id,
+        "status": "revoked",
+        "revoked_at": now
+    })))
 }
 
 #[post("/device-auth/challenge")]
 async fn device_auth_challenge(
     req: web::Json<ChallengeRequest>,
     state: web::Data<AppState>,
-) -> HttpResponse {
-    let Some(db) = &state.db else {
-        return error_json(
-            actix_web::http::StatusCode::SERVICE_UNAVAILABLE,
-            "DB_REQUIRED",
-            "Device authentication requires ScramDB configuration",
-        );
-    };
+) -> ApiResult<HttpResponse> {
+    let db = require_db(&state.db, "Device authentication")?;
 
     let username = req.username.trim().to_string();
     let device_id = req.device_id.trim().to_string();
-    if username.is_empty()
-        || device_id.is_empty()
-        || username.len() > 128
-        || device_id.len() > 128
-    {
-        return error_json(
-            actix_web::http::StatusCode::UNAUTHORIZED,
-            "INVALID_CREDENTIALS",
-            "Authentication failed",
-        );
+    if username.is_empty() || device_id.is_empty() || username.len() > 128 || device_id.len() > 128 {
+        return Err(ApiError::unauthorized("INVALID_CREDENTIALS", "Authentication failed"));
     }
 
-    match db.is_device_trusted(&username, &device_id).await {
-        Ok(true) => {}
-        Ok(false) => {
-            return error_json(
-                actix_web::http::StatusCode::UNAUTHORIZED,
-                "INVALID_CREDENTIALS",
-                "Authentication failed",
-            );
-        }
-        Err(err) => {
-            error!("ScramDB is_device_trusted failed: {err}");
-            return error_json(
-                actix_web::http::StatusCode::SERVICE_UNAVAILABLE,
-                "DB_UNAVAILABLE",
-                "Database unavailable",
-            );
-        }
+    let trusted = db
+        .is_device_trusted(&username, &device_id)
+        .await
+        .map_err(|e| db_unavailable("ScramDB is_device_trusted failed", e))?;
+    if !trusted {
+        return Err(ApiError::unauthorized("INVALID_CREDENTIALS", "Authentication failed"));
     }
 
     let mut nonce = [0u8; 32];
-    if getrandom::fill(&mut nonce).is_err() {
-        return error_json(
-            actix_web::http::StatusCode::INTERNAL_SERVER_ERROR,
-            "AUTH_ERROR",
-            "Challenge generation failed",
-        );
-    }
+    getrandom::fill(&mut nonce)
+        .map_err(|_| ApiError::internal("AUTH_ERROR", "Challenge generation failed"))?;
     let nonce_b64 = BASE64.encode(nonce);
     let challenge_id = Uuid::new_v4().to_string();
     let now = chrono::Utc::now().timestamp();
@@ -897,106 +720,59 @@ async fn device_auth_challenge(
         expires_at,
     };
 
-    if let Err(err) = db.create_challenge(&rec).await {
-        error!("ScramDB create_challenge failed: {err}");
-        return error_json(
-            actix_web::http::StatusCode::SERVICE_UNAVAILABLE,
-            "DB_UNAVAILABLE",
-            "Database unavailable",
-        );
-    }
+    db.create_challenge(&rec)
+        .await
+        .map_err(|e| db_unavailable("ScramDB create_challenge failed", e))?;
 
-    HttpResponse::Ok().json(serde_json::json!({
+    Ok(HttpResponse::Ok().json(serde_json::json!({
         "challenge_id": challenge_id,
         "nonce_b64": nonce_b64,
         "expires_at": expires_at
-    }))
+    })))
 }
 
 #[post("/device-auth/verify")]
 async fn device_auth_verify(
     req: web::Json<ChallengeVerifyRequest>,
     state: web::Data<AppState>,
-) -> HttpResponse {
-    let Some(db) = &state.db else {
-        return error_json(
-            actix_web::http::StatusCode::SERVICE_UNAVAILABLE,
-            "DB_REQUIRED",
-            "Device authentication requires ScramDB configuration",
-        );
-    };
+) -> ApiResult<HttpResponse> {
+    let db = require_db(&state.db, "Device authentication")?;
 
     let username = req.username.trim().to_string();
     let device_id = req.device_id.trim().to_string();
     let challenge_id = req.challenge_id.trim().to_string();
     let signature_b64 = req.signature_b64.trim();
 
-    if username.is_empty()
-        || device_id.is_empty()
-        || challenge_id.is_empty()
-        || signature_b64.is_empty()
-        || username.len() > 128
-        || device_id.len() > 128
-        || challenge_id.len() > 128
-        || signature_b64.len() > 256
-    {
-        return error_json(
-            actix_web::http::StatusCode::UNAUTHORIZED,
-            "INVALID_CREDENTIALS",
-            "Device authentication failed",
-        );
-    }
+    let ctx = ctx_for_user(&username);
+    RulePipeline::new()
+        .add_rule(PopFieldsRule)
+        .evaluate(
+            &PopVerifyInput {
+                username: &username,
+                device_id: &device_id,
+                challenge_id: &challenge_id,
+                signature_b64,
+            },
+            &ctx,
+        )
+        .await
+        .map_err(|v| ApiError::from_violation(v, StatusCode::UNAUTHORIZED))?;
 
     let device_rec = match db.get_device(&device_id).await {
         Ok(Some(rec)) if rec.user_id == username && rec.status == DeviceStatus::Trusted => rec,
-        Ok(_) => {
-            return error_json(
-                actix_web::http::StatusCode::UNAUTHORIZED,
-                "INVALID_CREDENTIALS",
-                "Device authentication failed",
-            );
-        }
-        Err(err) => {
-            error!("ScramDB get_device failed: {err}");
-            return error_json(
-                actix_web::http::StatusCode::SERVICE_UNAVAILABLE,
-                "DB_UNAVAILABLE",
-                "Database unavailable",
-            );
-        }
+        Ok(_) => return Err(ApiError::unauthorized("INVALID_CREDENTIALS", "Device authentication failed")),
+        Err(err) => return Err(db_unavailable("ScramDB get_device failed", err)),
     };
 
     let now = chrono::Utc::now().timestamp();
-    let challenge = match db
+    let challenge = db
         .consume_challenge(&challenge_id, &username, &device_id, now)
         .await
-    {
-        Ok(Some(ch)) => ch,
-        Ok(None) => {
-            return error_json(
-                actix_web::http::StatusCode::UNAUTHORIZED,
-                "INVALID_CREDENTIALS",
-                "Device authentication failed",
-            );
-        }
-        Err(err) => {
-            error!("ScramDB consume_challenge failed: {err}");
-            return error_json(
-                actix_web::http::StatusCode::SERVICE_UNAVAILABLE,
-                "DB_UNAVAILABLE",
-                "Database unavailable",
-            );
-        }
-    };
+        .map_err(|e| db_unavailable("ScramDB consume_challenge failed", e))?
+        .ok_or_else(|| ApiError::unauthorized("INVALID_CREDENTIALS", "Device authentication failed"))?;
 
-    let Ok(pub_id) = serde_json::from_str::<DevicePublicIdentity>(&device_rec.public_identity_json)
-    else {
-        return error_json(
-            actix_web::http::StatusCode::INTERNAL_SERVER_ERROR,
-            "AUTH_ERROR",
-            "Invalid stored device public identity",
-        );
-    };
+    let pub_id: DevicePublicIdentity = serde_json::from_str(&device_rec.public_identity_json)
+        .map_err(|_| ApiError::internal("AUTH_ERROR", "Invalid stored device public identity"))?;
 
     if verify_device_auth_challenge(
         &pub_id,
@@ -1009,26 +785,18 @@ async fn device_auth_verify(
     .is_err()
     {
         warn!(username = ?username, device_id = ?device_id, "Failed device Ed25519 PoP signature");
-        return error_json(
-            actix_web::http::StatusCode::UNAUTHORIZED,
-            "INVALID_CREDENTIALS",
-            "Device authentication failed",
-        );
+        return Err(ApiError::unauthorized("INVALID_CREDENTIALS", "Device authentication failed"));
     }
 
-    let Ok((token, claims)) = state.issuer.issue_for_device(&username, Some(&device_id)) else {
+    let (token, claims) = state.issuer.issue_for_device(&username, Some(&device_id)).map_err(|_| {
         error!("Failed to sign device JWT");
-        return error_json(
-            actix_web::http::StatusCode::INTERNAL_SERVER_ERROR,
-            "AUTH_ERROR",
-            "Authentication service error",
-        );
-    };
+        ApiError::internal("AUTH_ERROR", "Authentication service error")
+    })?;
 
     let cookie = build_session_cookie(token.as_str(), state.cookie_secure, state.issuer.ttl_secs());
     info!(username = ?username, device_id = ?device_id, session_id = %claims.jti, "Device authenticated via Ed25519 PoP");
 
-    HttpResponse::Ok()
+    Ok(HttpResponse::Ok()
         .insert_header(("Cache-Control", "no-store"))
         .insert_header(("Pragma", "no-cache"))
         .cookie(cookie)
@@ -1039,23 +807,18 @@ async fn device_auth_verify(
             suite: state.key_meta.suite.clone(),
             device_id: Some(device_id),
             access_token: Some(token.to_string()),
-        })
+        }))
 }
 
 #[get("/health")]
-async fn health(state: web::Data<AppState>) -> HttpResponse {
+async fn health(state: web::Data<AppState>) -> ApiResult<HttpResponse> {
     if let Some(db) = &state.db {
-        if let Err(err) = db.ping().await {
-            error!("ScramDB health ping failed: {err}");
-            return error_json(
-                actix_web::http::StatusCode::SERVICE_UNAVAILABLE,
-                "DB_UNAVAILABLE",
-                "Database unavailable",
-            );
-        }
+        db.ping()
+            .await
+            .map_err(|e| db_unavailable("ScramDB health ping failed", e))?;
     }
 
-    HttpResponse::Ok().json(serde_json::json!({ "status": "ok" }))
+    Ok(HttpResponse::Ok().json(serde_json::json!({ "status": "ok" })))
 }
 
 fn load_users_file(path: &Path) -> Result<HashMap<String, String>, String> {

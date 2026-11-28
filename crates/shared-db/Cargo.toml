@@ -6,9 +6,8 @@ license.workspace = true
 
 [dependencies]
 chrono.workspace = true
+parsql = { workspace = true, features = ["scramdb-pool", "deadpool-postgres"] }
 serde.workspace = true
-serde_json.workspace = true
-sqlx.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true

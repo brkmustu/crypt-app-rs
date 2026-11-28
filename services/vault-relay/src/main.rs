@@ -5,11 +5,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use actix_web::{App, HttpResponse, HttpServer, delete, get, post, put, web};
+use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
+use clrinf_core::{BusinessRule, RulePipeline, RuleResult};
 use futures_util::StreamExt;
 use iggy::prelude::*;
 use serde::{Deserialize, Serialize};
-use shared_auth::{AuthenticatedUser, JwtVerifier};
+use shared_auth::{ApiError, ApiResult, AuthenticatedUser, JwtVerifier, ctx_for_user};
 use shared_db::{
     DbError, DbStore, DeviceStatus, EncryptedChunkRecord, EncryptedVaultRecord,
     TransferMailboxRecord,
@@ -68,61 +70,139 @@ struct VaultSyncEntry {
     vault: serde_json::Value,
 }
 
-fn err_json(status: actix_web::http::StatusCode, code: &str, msg: &str) -> HttpResponse {
-    HttpResponse::build(status).json(serde_json::json!({
-        "error": msg,
-        "code": code,
-    }))
+fn db_unavailable(context: &str, err: impl std::fmt::Display) -> ApiError {
+    error!("{context}: {err}");
+    ApiError::service_unavailable("DB_UNAVAILABLE", "Database unavailable")
 }
 
-async fn require_trusted_device(
-    user: &AuthenticatedUser,
-    db: &DbStore,
-) -> Result<String, Box<HttpResponse>> {
-    let Some(device_id) = user.device_id.as_deref() else {
-        return Err(Box::new(err_json(
-            actix_web::http::StatusCode::FORBIDDEN,
+struct TransferInput<'a> {
+    envelope: &'a TransferEnvelope,
+    now: i64,
+}
+
+struct TransferFieldsRule;
+
+#[async_trait]
+impl<'a> BusinessRule<TransferInput<'a>> for TransferFieldsRule {
+    fn priority(&self) -> i32 {
+        10
+    }
+
+    async fn evaluate(&self, input: &TransferInput<'a>, _ctx: &clrinf_core::RequestContext) -> RuleResult {
+        if input.envelope.recipient_device_id.trim().is_empty()
+            || input.envelope.transfer_id.trim().is_empty()
+        {
+            RuleResult::failed("INVALID_TRANSFER", "Missing transfer_id or recipient_device_id")
+        } else {
+            RuleResult::success()
+        }
+    }
+}
+
+struct TransferTtlRule;
+
+#[async_trait]
+impl<'a> BusinessRule<TransferInput<'a>> for TransferTtlRule {
+    fn priority(&self) -> i32 {
+        20
+    }
+
+    async fn evaluate(&self, input: &TransferInput<'a>, _ctx: &clrinf_core::RequestContext) -> RuleResult {
+        if input.envelope.expires_at <= input.now
+            || input.envelope.expires_at - input.now > MAX_TRANSFER_TTL_SECS
+        {
+            RuleResult::failed("INVALID_TRANSFER_TTL", "Transfer TTL must be between 1 second and 7 days")
+        } else {
+            RuleResult::success()
+        }
+    }
+}
+
+struct VaultUpsertInput<'a> {
+    vault_id: &'a str,
+    vault: &'a VaultBlob,
+}
+
+struct VaultHeaderRule;
+
+#[async_trait]
+impl<'a> BusinessRule<VaultUpsertInput<'a>> for VaultHeaderRule {
+    fn priority(&self) -> i32 {
+        10
+    }
+
+    async fn evaluate(&self, input: &VaultUpsertInput<'a>, _ctx: &clrinf_core::RequestContext) -> RuleResult {
+        if input.vault_id.trim().is_empty()
+            || input.vault_id.len() > 128
+            || input.vault.vault_id != input.vault_id
+            || input.vault.version != VAULT_FORMAT_VERSION
+            || input.vault.suite != VAULT_CRYPTO_SUITE
+            || input.vault.key_slots.is_empty()
+            || input.vault.key_slots.len() > MAX_KEY_SLOTS
+            || input.vault.revision == 0
+        {
+            RuleResult::failed("INVALID_VAULT_BLOB", "VaultBlob header, key_slots, or revision invalid")
+        } else {
+            RuleResult::success()
+        }
+    }
+}
+
+struct ChunkUploadInput<'a> {
+    blob_id: &'a str,
+    vault_id: &'a str,
+    file_id: &'a str,
+}
+
+struct ChunkMetadataRule;
+
+#[async_trait]
+impl<'a> BusinessRule<ChunkUploadInput<'a>> for ChunkMetadataRule {
+    fn priority(&self) -> i32 {
+        10
+    }
+
+    async fn evaluate(&self, input: &ChunkUploadInput<'a>, _ctx: &clrinf_core::RequestContext) -> RuleResult {
+        if input.blob_id.trim().is_empty()
+            || input.blob_id.len() != 64
+            || input.vault_id.trim().is_empty()
+            || input.vault_id.len() > 128
+            || input.file_id.trim().is_empty()
+            || input.file_id.len() > 128
+        {
+            RuleResult::failed("INVALID_CHUNK", "Invalid blob_id, vault_id, or file_id")
+        } else {
+            RuleResult::success()
+        }
+    }
+}
+
+async fn require_trusted_device(user: &AuthenticatedUser, db: &DbStore) -> ApiResult<String> {
+    let device_id = user.device_id.as_deref().ok_or_else(|| {
+        ApiError::forbidden(
             "DEVICE_TOKEN_REQUIRED",
             "Device-bound JWT is required for vault relay operations",
-        )));
-    };
+        )
+    })?;
 
     let now = chrono::Utc::now().timestamp();
-    match db.is_jti_revoked(&user.session_id, now).await {
-        Ok(true) => {
-            return Err(Box::new(err_json(
-                actix_web::http::StatusCode::UNAUTHORIZED,
-                "TOKEN_REVOKED",
-                "Session token has been revoked",
-            )));
-        }
-        Err(err) => {
-            error!("ScramDB revocation lookup failed: {err}");
-            return Err(Box::new(err_json(
-                actix_web::http::StatusCode::SERVICE_UNAVAILABLE,
-                "DB_UNAVAILABLE",
-                "Database unavailable",
-            )));
-        }
-        Ok(false) => {}
+    if db
+        .is_jti_revoked(&user.session_id, now)
+        .await
+        .map_err(|e| db_unavailable("ScramDB revocation lookup failed", e))?
+    {
+        return Err(ApiError::unauthorized("TOKEN_REVOKED", "Session token has been revoked"));
     }
 
-    match db.is_device_trusted(&user.user_id, device_id).await {
-        Ok(true) => Ok(device_id.to_string()),
-        Ok(false) => Err(Box::new(err_json(
-            actix_web::http::StatusCode::UNAUTHORIZED,
-            "DEVICE_UNTRUSTED",
-            "Device is untrusted or revoked",
-        ))),
-        Err(err) => {
-            error!("ScramDB device trust check failed: {err}");
-            Err(Box::new(err_json(
-                actix_web::http::StatusCode::SERVICE_UNAVAILABLE,
-                "DB_UNAVAILABLE",
-                "Database unavailable",
-            )))
-        }
+    let trusted = db
+        .is_device_trusted(&user.user_id, device_id)
+        .await
+        .map_err(|e| db_unavailable("ScramDB device trust check failed", e))?;
+    if !trusted {
+        return Err(ApiError::unauthorized("DEVICE_UNTRUSTED", "Device is untrusted or revoked"));
     }
+
+    Ok(device_id.to_string())
 }
 
 fn mode_as_str(mode: TransferMode) -> &'static str {
@@ -132,33 +212,17 @@ fn mode_as_str(mode: TransferMode) -> &'static str {
     }
 }
 
-async fn publish_iggy_event(
-    producer: &IggyProducer,
-    event: &VaultRelayEvent,
-) -> Result<(), Box<HttpResponse>> {
-    let bytes = serde_json::to_vec(event).map_err(|_| {
-        Box::new(err_json(
-            actix_web::http::StatusCode::INTERNAL_SERVER_ERROR,
-            "SERIALIZE_ERROR",
-            "Failed to serialize relay event",
-        ))
-    })?;
+async fn publish_iggy_event(producer: &IggyProducer, event: &VaultRelayEvent) -> ApiResult<()> {
+    let bytes = serde_json::to_vec(event)
+        .map_err(|_| ApiError::internal("SERIALIZE_ERROR", "Failed to serialize relay event"))?;
     let msg = IggyMessage::builder().payload(bytes.into()).build().map_err(|e| {
         error!("Failed to build IggyMessage: {e}");
-        Box::new(err_json(
-            actix_web::http::StatusCode::SERVICE_UNAVAILABLE,
-            "QUEUE_ERROR",
-            "Messaging broker unavailable",
-        ))
+        ApiError::service_unavailable("QUEUE_ERROR", "Messaging broker unavailable")
     })?;
 
     producer.send(vec![msg]).await.map_err(|e| {
         error!("Failed to publish relay event to Apache Iggy: {e}");
-        Box::new(err_json(
-            actix_web::http::StatusCode::SERVICE_UNAVAILABLE,
-            "QUEUE_ERROR",
-            "Messaging broker unavailable",
-        ))
+        ApiError::service_unavailable("QUEUE_ERROR", "Messaging broker unavailable")
     })?;
 
     Ok(())
@@ -169,108 +233,56 @@ async fn submit_transfer(
     user: AuthenticatedUser,
     req: web::Json<TransferEnvelope>,
     state: web::Data<AppState>,
-) -> HttpResponse {
-    let caller_device_id = match require_trusted_device(&user, &state.db).await {
-        Ok(id) => id,
-        Err(resp) => return *resp,
-    };
+) -> ApiResult<HttpResponse> {
+    let caller_device_id = require_trusted_device(&user, &state.db).await?;
 
     let envelope = req.into_inner();
     if envelope.user_id != user.user_id || envelope.sender_device_id != caller_device_id {
-        return err_json(
-            actix_web::http::StatusCode::FORBIDDEN,
+        return Err(ApiError::forbidden(
             "SENDER_MISMATCH",
             "Transfer sender does not match authenticated device session",
-        );
-    }
-    if envelope.recipient_device_id.trim().is_empty()
-        || envelope.transfer_id.trim().is_empty()
-    {
-        return err_json(
-            actix_web::http::StatusCode::BAD_REQUEST,
-            "INVALID_TRANSFER",
-            "Missing transfer_id or recipient_device_id",
-        );
+        ));
     }
 
     let now = chrono::Utc::now().timestamp();
-    if envelope.expires_at <= now || envelope.expires_at - now > MAX_TRANSFER_TTL_SECS {
-        return err_json(
-            actix_web::http::StatusCode::BAD_REQUEST,
-            "INVALID_TRANSFER_TTL",
-            "Transfer TTL must be between 1 second and 7 days",
-        );
-    }
+    let ctx = ctx_for_user(&user.user_id);
+    RulePipeline::new()
+        .add_rule(TransferFieldsRule)
+        .add_rule(TransferTtlRule)
+        .evaluate(&TransferInput { envelope: &envelope, now }, &ctx)
+        .await?;
 
-    let Ok(envelope_json) = serde_json::to_string(&envelope) else {
-        return err_json(
-            actix_web::http::StatusCode::BAD_REQUEST,
-            "INVALID_TRANSFER",
-            "Failed to serialize transfer envelope",
-        );
-    };
+    let envelope_json = serde_json::to_string(&envelope)
+        .map_err(|_| ApiError::bad_request("INVALID_TRANSFER", "Failed to serialize transfer envelope"))?;
     if envelope_json.len() > MAX_TRANSFER_ENVELOPE_BYTES {
-        return err_json(
-            actix_web::http::StatusCode::PAYLOAD_TOO_LARGE,
-            "TRANSFER_TOO_LARGE",
-            "Transfer envelope exceeds size limit",
-        );
+        return Err(ApiError::payload_too_large("TRANSFER_TOO_LARGE", "Transfer envelope exceeds size limit"));
     }
 
     let sender_rec = match state.db.get_device(&caller_device_id).await {
         Ok(Some(rec)) if rec.user_id == user.user_id && rec.status == DeviceStatus::Trusted => rec,
-        Ok(_) => {
-            return err_json(
-                actix_web::http::StatusCode::UNAUTHORIZED,
-                "DEVICE_UNTRUSTED",
-                "Sender device is not trusted",
-            );
-        }
-        Err(err) => {
-            error!("ScramDB get sender device failed: {err}");
-            return err_json(
-                actix_web::http::StatusCode::SERVICE_UNAVAILABLE,
-                "DB_UNAVAILABLE",
-                "Database unavailable",
-            );
-        }
+        Ok(_) => return Err(ApiError::unauthorized("DEVICE_UNTRUSTED", "Sender device is not trusted")),
+        Err(e) => return Err(db_unavailable("ScramDB get sender device failed", e)),
     };
 
     match state.db.get_device(&envelope.recipient_device_id).await {
         Ok(Some(rec)) if rec.user_id == user.user_id && rec.status == DeviceStatus::Trusted => {}
         Ok(_) => {
-            return err_json(
-                actix_web::http::StatusCode::BAD_REQUEST,
+            return Err(ApiError::bad_request(
                 "RECIPIENT_UNTRUSTED",
                 "Recipient device does not exist or is not trusted for this user",
-            );
+            ));
         }
-        Err(err) => {
-            error!("ScramDB get recipient device failed: {err}");
-            return err_json(
-                actix_web::http::StatusCode::SERVICE_UNAVAILABLE,
-                "DB_UNAVAILABLE",
-                "Database unavailable",
-            );
-        }
+        Err(e) => return Err(db_unavailable("ScramDB get recipient device failed", e)),
     };
 
-    let Ok(sender_pub) =
-        serde_json::from_str::<DevicePublicIdentity>(&sender_rec.public_identity_json)
-    else {
-        return err_json(
-            actix_web::http::StatusCode::INTERNAL_SERVER_ERROR,
-            "CORRUPT_DEVICE_RECORD",
-            "Invalid stored sender identity",
-        );
-    };
+    let sender_pub: DevicePublicIdentity = serde_json::from_str(&sender_rec.public_identity_json)
+        .map_err(|_| ApiError::internal("CORRUPT_DEVICE_RECORD", "Invalid stored sender identity"))?;
 
     if verify_transfer_envelope_signature(&envelope, &sender_pub, &user.user_id, now).is_err() {
-        return err_json(
-            actix_web::http::StatusCode::BAD_REQUEST,
+        return Err(ApiError::bad_request(
             "INVALID_TRANSFER_SIGNATURE",
             "Transfer envelope Ed25519 signature, metadata, or digest invalid",
-        );
+        ));
     }
 
     let envelope_sha256 = envelope.envelope_sha256();
@@ -286,47 +298,22 @@ async fn submit_transfer(
         expires_at: envelope.expires_at,
     };
 
-    match state
+    let pending_cnt = state
         .db
         .count_pending_transfers_for_user(&user.user_id, now)
         .await
-    {
-        Ok(cnt) if cnt >= MAX_PENDING_TRANSFERS_PER_USER => {
-            return err_json(
-                actix_web::http::StatusCode::TOO_MANY_REQUESTS,
-                "MAILBOX_QUOTA_EXCEEDED",
-                "Too many pending transfers for account",
-            );
-        }
-        Ok(_) => {}
-        Err(err) => {
-            error!("ScramDB count_pending_transfers failed: {err}");
-            return err_json(
-                actix_web::http::StatusCode::SERVICE_UNAVAILABLE,
-                "DB_UNAVAILABLE",
-                "Database unavailable",
-            );
-        }
+        .map_err(|e| db_unavailable("ScramDB count_pending_transfers failed", e))?;
+    if pending_cnt >= MAX_PENDING_TRANSFERS_PER_USER {
+        return Err(ApiError::too_many_requests(
+            "MAILBOX_QUOTA_EXCEEDED",
+            "Too many pending transfers for account",
+        ));
     }
 
-    match state.db.enqueue_transfer(&rec, now).await {
-        Ok(()) => {}
-        Err(DbError::Conflict(msg)) => {
-            return err_json(
-                actix_web::http::StatusCode::CONFLICT,
-                "TRANSFER_REPLAY",
-                &msg,
-            );
-        }
-        Err(err) => {
-            error!("ScramDB enqueue_transfer failed: {err}");
-            return err_json(
-                actix_web::http::StatusCode::SERVICE_UNAVAILABLE,
-                "DB_UNAVAILABLE",
-                "Database unavailable",
-            );
-        }
-    }
+    state.db.enqueue_transfer(&rec, now).await.map_err(|err| match err {
+        DbError::Conflict(msg) => ApiError::conflict("TRANSFER_REPLAY", msg),
+        other => db_unavailable("ScramDB enqueue_transfer failed", other),
+    })?;
 
     let event = VaultRelayEvent::TransferAvailable {
         transfer_id: envelope.transfer_id.clone(),
@@ -342,39 +329,26 @@ async fn submit_transfer(
     }
 
     info!(transfer_id = %rec.transfer_id, "Queued Zero-Knowledge device transfer");
-    HttpResponse::Accepted().json(serde_json::json!({
+    Ok(HttpResponse::Accepted().json(serde_json::json!({
         "transfer_id": rec.transfer_id,
         "status": "queued",
         "expires_at": rec.expires_at
-    }))
+    })))
 }
 
 #[get("/transfers/pending")]
 async fn list_pending_transfers(
     user: AuthenticatedUser,
     state: web::Data<AppState>,
-) -> HttpResponse {
-    let caller_device_id = match require_trusted_device(&user, &state.db).await {
-        Ok(id) => id,
-        Err(resp) => return *resp,
-    };
+) -> ApiResult<HttpResponse> {
+    let caller_device_id = require_trusted_device(&user, &state.db).await?;
 
     let now = chrono::Utc::now().timestamp();
-    let rows = match state
+    let rows = state
         .db
         .list_pending_transfers(&user.user_id, &caller_device_id, now)
         .await
-    {
-        Ok(r) => r,
-        Err(err) => {
-            error!("ScramDB list_pending_transfers failed: {err}");
-            return err_json(
-                actix_web::http::StatusCode::SERVICE_UNAVAILABLE,
-                "DB_UNAVAILABLE",
-                "Database unavailable",
-            );
-        }
-    };
+        .map_err(|e| db_unavailable("ScramDB list_pending_transfers failed", e))?;
 
     let mut transfers = Vec::with_capacity(rows.len());
     for row in rows {
@@ -383,7 +357,7 @@ async fn list_pending_transfers(
         }
     }
 
-    HttpResponse::Ok().json(serde_json::json!({ "transfers": transfers }))
+    Ok(HttpResponse::Ok().json(serde_json::json!({ "transfers": transfers })))
 }
 
 #[get("/transfers/{transfer_id}")]
@@ -391,41 +365,21 @@ async fn get_transfer(
     user: AuthenticatedUser,
     path: web::Path<String>,
     state: web::Data<AppState>,
-) -> HttpResponse {
-    let caller_device_id = match require_trusted_device(&user, &state.db).await {
-        Ok(id) => id,
-        Err(resp) => return *resp,
-    };
+) -> ApiResult<HttpResponse> {
+    let caller_device_id = require_trusted_device(&user, &state.db).await?;
 
     let transfer_id = path.into_inner();
     let now = chrono::Utc::now().timestamp();
-    match state
+    let row = state
         .db
         .get_pending_transfer(&user.user_id, &caller_device_id, &transfer_id, now)
         .await
-    {
-        Ok(Some(row)) => match serde_json::from_str::<serde_json::Value>(&row.envelope_json) {
-            Ok(env_val) => HttpResponse::Ok().json(serde_json::json!({ "transfer": env_val })),
-            Err(_) => err_json(
-                actix_web::http::StatusCode::INTERNAL_SERVER_ERROR,
-                "CORRUPT_MAILBOX",
-                "Stored envelope corrupt",
-            ),
-        },
-        Ok(None) => err_json(
-            actix_web::http::StatusCode::NOT_FOUND,
-            "TRANSFER_NOT_FOUND",
-            "Transfer not found or already acknowledged",
-        ),
-        Err(err) => {
-            error!("ScramDB get_pending_transfer failed: {err}");
-            err_json(
-                actix_web::http::StatusCode::SERVICE_UNAVAILABLE,
-                "DB_UNAVAILABLE",
-                "Database unavailable",
-            )
-        }
-    }
+        .map_err(|e| db_unavailable("ScramDB get_pending_transfer failed", e))?
+        .ok_or_else(|| ApiError::not_found("TRANSFER_NOT_FOUND", "Transfer not found or already acknowledged"))?;
+
+    let env_val: serde_json::Value = serde_json::from_str(&row.envelope_json)
+        .map_err(|_| ApiError::internal("CORRUPT_MAILBOX", "Stored envelope corrupt"))?;
+    Ok(HttpResponse::Ok().json(serde_json::json!({ "transfer": env_val })))
 }
 
 #[post("/transfers/{transfer_id}/ack")]
@@ -434,11 +388,8 @@ async fn ack_transfer(
     path: web::Path<String>,
     req: web::Json<DeliveryAck>,
     state: web::Data<AppState>,
-) -> HttpResponse {
-    let caller_device_id = match require_trusted_device(&user, &state.db).await {
-        Ok(id) => id,
-        Err(resp) => return *resp,
-    };
+) -> ApiResult<HttpResponse> {
+    let caller_device_id = require_trusted_device(&user, &state.db).await?;
 
     let transfer_id = path.into_inner();
     let ack = req.into_inner();
@@ -446,99 +397,49 @@ async fn ack_transfer(
         || ack.user_id != user.user_id
         || ack.recipient_device_id != caller_device_id
     {
-        return err_json(
-            actix_web::http::StatusCode::FORBIDDEN,
+        return Err(ApiError::forbidden(
             "ACK_MISMATCH",
             "DeliveryAck does not match authenticated recipient device",
-        );
+        ));
     }
 
     let caller_rec = match state.db.get_device(&caller_device_id).await {
         Ok(Some(rec)) if rec.user_id == user.user_id && rec.status == DeviceStatus::Trusted => rec,
-        Ok(_) => {
-            return err_json(
-                actix_web::http::StatusCode::UNAUTHORIZED,
-                "DEVICE_UNTRUSTED",
-                "Device record unavailable or revoked",
-            );
-        }
-        Err(err) => {
-            error!("ScramDB get caller device failed on ack: {err}");
-            return err_json(
-                actix_web::http::StatusCode::SERVICE_UNAVAILABLE,
-                "DB_UNAVAILABLE",
-                "Database unavailable",
-            );
-        }
+        Ok(_) => return Err(ApiError::unauthorized("DEVICE_UNTRUSTED", "Device record unavailable or revoked")),
+        Err(e) => return Err(db_unavailable("ScramDB get caller device failed on ack", e)),
     };
-    let Ok(caller_pub) =
-        serde_json::from_str::<DevicePublicIdentity>(&caller_rec.public_identity_json)
-    else {
-        return err_json(
-            actix_web::http::StatusCode::INTERNAL_SERVER_ERROR,
-            "CORRUPT_DEVICE_RECORD",
-            "Invalid device public identity",
-        );
-    };
+    let caller_pub: DevicePublicIdentity = serde_json::from_str(&caller_rec.public_identity_json)
+        .map_err(|_| ApiError::internal("CORRUPT_DEVICE_RECORD", "Invalid device public identity"))?;
 
     let now = chrono::Utc::now().timestamp();
-    let mailbox_rec = match state
+    let mailbox_rec = state
         .db
         .get_pending_transfer(&user.user_id, &caller_device_id, &transfer_id, now)
         .await
-    {
-        Ok(Some(r)) => r,
-        Ok(None) => {
-            return err_json(
-                actix_web::http::StatusCode::NOT_FOUND,
-                "TRANSFER_NOT_FOUND",
-                "Transfer not found",
-            );
-        }
-        Err(err) => {
-            error!("ScramDB get_pending_transfer failed: {err}");
-            return err_json(
-                actix_web::http::StatusCode::SERVICE_UNAVAILABLE,
-                "DB_UNAVAILABLE",
-                "Database unavailable",
-            );
-        }
-    };
+        .map_err(|e| db_unavailable("ScramDB get_pending_transfer failed", e))?
+        .ok_or_else(|| ApiError::not_found("TRANSFER_NOT_FOUND", "Transfer not found"))?;
 
     if verify_delivery_ack(&ack, &caller_pub, &mailbox_rec.envelope_sha256).is_err() {
-        return err_json(
-            actix_web::http::StatusCode::BAD_REQUEST,
+        return Err(ApiError::bad_request(
             "INVALID_ACK_SIGNATURE",
             "DeliveryAck Ed25519 signature or digest invalid",
-        );
+        ));
     }
 
-    match state
+    let purged = state
         .db
         .purge_transfer_on_ack(&user.user_id, &caller_device_id, &transfer_id)
         .await
-    {
-        Ok(true) => {
-            info!(transfer_id = %transfer_id, recipient_device_id = %caller_device_id, "Purged acknowledged transfer from mailbox");
-            HttpResponse::Ok().json(serde_json::json!({
-                "transfer_id": transfer_id,
-                "status": "acknowledged_and_purged"
-            }))
-        }
-        Ok(false) => err_json(
-            actix_web::http::StatusCode::NOT_FOUND,
-            "TRANSFER_NOT_FOUND",
-            "Transfer already purged",
-        ),
-        Err(err) => {
-            error!("ScramDB purge_transfer_on_ack failed: {err}");
-            err_json(
-                actix_web::http::StatusCode::SERVICE_UNAVAILABLE,
-                "DB_UNAVAILABLE",
-                "Database unavailable",
-            )
-        }
+        .map_err(|e| db_unavailable("ScramDB purge_transfer_on_ack failed", e))?;
+    if !purged {
+        return Err(ApiError::not_found("TRANSFER_NOT_FOUND", "Transfer already purged"));
     }
+
+    info!(transfer_id = %transfer_id, recipient_device_id = %caller_device_id, "Purged acknowledged transfer from mailbox");
+    Ok(HttpResponse::Ok().json(serde_json::json!({
+        "transfer_id": transfer_id,
+        "status": "acknowledged_and_purged"
+    })))
 }
 
 #[put("/vaults/{vault_id}")]
@@ -547,72 +448,38 @@ async fn upsert_vault(
     path: web::Path<String>,
     req: web::Json<UpsertVaultRequest>,
     state: web::Data<AppState>,
-) -> HttpResponse {
-    let caller_device_id = match require_trusted_device(&user, &state.db).await {
-        Ok(id) => id,
-        Err(resp) => return *resp,
-    };
+) -> ApiResult<HttpResponse> {
+    let caller_device_id = require_trusted_device(&user, &state.db).await?;
 
     let vault_id = path.into_inner();
     let payload = req.into_inner();
     let vault = payload.vault;
+    let ctx = ctx_for_user(&user.user_id);
 
-    if vault_id.trim().is_empty()
-        || vault_id.len() > 128
-        || vault.vault_id != vault_id
-        || vault.version != VAULT_FORMAT_VERSION
-        || vault.suite != VAULT_CRYPTO_SUITE
-        || vault.key_slots.is_empty()
-        || vault.key_slots.len() > MAX_KEY_SLOTS
-        || vault.revision == 0
-    {
-        return err_json(
-            actix_web::http::StatusCode::BAD_REQUEST,
-            "INVALID_VAULT_BLOB",
-            "VaultBlob header, key_slots, or revision invalid",
-        );
-    }
+    RulePipeline::new()
+        .add_rule(VaultHeaderRule)
+        .evaluate(&VaultUpsertInput { vault_id: &vault_id, vault: &vault }, &ctx)
+        .await?;
 
-    let Ok(revision_i64) = i64::try_from(vault.revision) else {
-        return err_json(
-            actix_web::http::StatusCode::BAD_REQUEST,
-            "INVALID_VAULT_BLOB",
-            "Vault revision out of range",
-        );
-    };
-    let Ok(vault_blob_json) = serde_json::to_string(&vault) else {
-        return err_json(
-            actix_web::http::StatusCode::BAD_REQUEST,
-            "INVALID_VAULT_BLOB",
-            "Failed to serialize VaultBlob",
-        );
-    };
+    let revision_i64 = i64::try_from(vault.revision)
+        .map_err(|_| ApiError::bad_request("INVALID_VAULT_BLOB", "Vault revision out of range"))?;
+    let vault_blob_json = serde_json::to_string(&vault)
+        .map_err(|_| ApiError::bad_request("INVALID_VAULT_BLOB", "Failed to serialize VaultBlob"))?;
     if vault_blob_json.len() > MAX_VAULT_BLOB_BYTES {
-        return err_json(
-            actix_web::http::StatusCode::PAYLOAD_TOO_LARGE,
-            "VAULT_TOO_LARGE",
-            "Encrypted VaultBlob exceeds size limit",
-        );
+        return Err(ApiError::payload_too_large("VAULT_TOO_LARGE", "Encrypted VaultBlob exceeds size limit"));
     }
 
     if payload.expected_revision.is_none() {
-        match state.db.count_user_vaults(&user.user_id).await {
-            Ok(cnt) if cnt >= MAX_VAULTS_PER_USER => {
-                return err_json(
-                    actix_web::http::StatusCode::TOO_MANY_REQUESTS,
-                    "VAULT_QUOTA_EXCEEDED",
-                    "Maximum encrypted vaults per user reached",
-                );
-            }
-            Ok(_) => {}
-            Err(err) => {
-                error!("ScramDB count_user_vaults failed: {err}");
-                return err_json(
-                    actix_web::http::StatusCode::SERVICE_UNAVAILABLE,
-                    "DB_UNAVAILABLE",
-                    "Database unavailable",
-                );
-            }
+        let cnt = state
+            .db
+            .count_user_vaults(&user.user_id)
+            .await
+            .map_err(|e| db_unavailable("ScramDB count_user_vaults failed", e))?;
+        if cnt >= MAX_VAULTS_PER_USER {
+            return Err(ApiError::too_many_requests(
+                "VAULT_QUOTA_EXCEEDED",
+                "Maximum encrypted vaults per user reached",
+            ));
         }
     }
 
@@ -629,35 +496,15 @@ async fn upsert_vault(
         deleted_at: None,
     };
 
-    let saved = match state
+    let saved = state
         .db
         .upsert_encrypted_vault(&rec, payload.expected_revision)
         .await
-    {
-        Ok(s) => s,
-        Err(DbError::Conflict(msg)) => {
-            return err_json(
-                actix_web::http::StatusCode::CONFLICT,
-                "REVISION_CONFLICT",
-                &msg,
-            );
-        }
-        Err(DbError::NotFound) => {
-            return err_json(
-                actix_web::http::StatusCode::NOT_FOUND,
-                "VAULT_NOT_FOUND",
-                "Vault not found",
-            );
-        }
-        Err(err) => {
-            error!("ScramDB upsert_encrypted_vault failed: {err}");
-            return err_json(
-                actix_web::http::StatusCode::SERVICE_UNAVAILABLE,
-                "DB_UNAVAILABLE",
-                "Database unavailable",
-            );
-        }
-    };
+        .map_err(|err| match err {
+            DbError::Conflict(msg) => ApiError::conflict("REVISION_CONFLICT", msg),
+            DbError::NotFound => ApiError::not_found("VAULT_NOT_FOUND", "Vault not found"),
+            other => db_unavailable("ScramDB upsert_encrypted_vault failed", other),
+        })?;
 
     let sync_event = VaultRelayEvent::VaultUpdated {
         vault_id: saved.vault_id.clone(),
@@ -672,11 +519,11 @@ async fn upsert_vault(
         warn!(vault_id = %saved.vault_id, "Vault persisted in ScramDB; real-time Iggy push degraded: {:?}", err.status());
     }
 
-    HttpResponse::Ok().json(serde_json::json!({
+    Ok(HttpResponse::Ok().json(serde_json::json!({
         "vault_id": saved.vault_id,
         "revision": saved.revision,
         "updated_at": saved.updated_at
-    }))
+    })))
 }
 
 #[get("/vaults")]
@@ -684,22 +531,14 @@ async fn list_vaults(
     user: AuthenticatedUser,
     query: web::Query<ListVaultsQuery>,
     state: web::Data<AppState>,
-) -> HttpResponse {
-    if let Err(resp) = require_trusted_device(&user, &state.db).await {
-        return *resp;
-    }
+) -> ApiResult<HttpResponse> {
+    require_trusted_device(&user, &state.db).await?;
 
-    let records = match state.db.list_encrypted_vaults(&user.user_id, query.since).await {
-        Ok(r) => r,
-        Err(err) => {
-            error!("ScramDB list_encrypted_vaults failed: {err}");
-            return err_json(
-                actix_web::http::StatusCode::SERVICE_UNAVAILABLE,
-                "DB_UNAVAILABLE",
-                "Database unavailable",
-            );
-        }
-    };
+    let records = state
+        .db
+        .list_encrypted_vaults(&user.user_id, query.since)
+        .await
+        .map_err(|e| db_unavailable("ScramDB list_encrypted_vaults failed", e))?;
 
     let mut vaults = Vec::with_capacity(records.len());
     for rec in records {
@@ -717,7 +556,7 @@ async fn list_vaults(
         }
     }
 
-    HttpResponse::Ok().json(serde_json::json!({ "vaults": vaults }))
+    Ok(HttpResponse::Ok().json(serde_json::json!({ "vaults": vaults })))
 }
 
 #[get("/vaults/{vault_id}")]
@@ -725,44 +564,29 @@ async fn get_vault(
     user: AuthenticatedUser,
     path: web::Path<String>,
     state: web::Data<AppState>,
-) -> HttpResponse {
-    if let Err(resp) = require_trusted_device(&user, &state.db).await {
-        return *resp;
-    }
+) -> ApiResult<HttpResponse> {
+    require_trusted_device(&user, &state.db).await?;
 
     let vault_id = path.into_inner();
-    match state.db.get_encrypted_vault(&user.user_id, &vault_id).await {
-        Ok(Some(rec)) => match serde_json::from_str::<serde_json::Value>(&rec.vault_blob_json) {
-            Ok(vault_val) => HttpResponse::Ok().json(VaultSyncEntry {
-                vault_id: rec.vault_id,
-                parent_vault_id: rec.parent_vault_id,
-                revision: rec.revision,
-                updated_by_device_id: rec.updated_by_device_id,
-                created_at: rec.created_at,
-                updated_at: rec.updated_at,
-                deleted_at: rec.deleted_at,
-                vault: vault_val,
-            }),
-            Err(_) => err_json(
-                actix_web::http::StatusCode::INTERNAL_SERVER_ERROR,
-                "CORRUPT_VAULT",
-                "Stored encrypted vault corrupt",
-            ),
-        },
-        Ok(None) => err_json(
-            actix_web::http::StatusCode::NOT_FOUND,
-            "VAULT_NOT_FOUND",
-            "Vault not found",
-        ),
-        Err(err) => {
-            error!("ScramDB get_encrypted_vault failed: {err}");
-            err_json(
-                actix_web::http::StatusCode::SERVICE_UNAVAILABLE,
-                "DB_UNAVAILABLE",
-                "Database unavailable",
-            )
-        }
-    }
+    let rec = state
+        .db
+        .get_encrypted_vault(&user.user_id, &vault_id)
+        .await
+        .map_err(|e| db_unavailable("ScramDB get_encrypted_vault failed", e))?
+        .ok_or_else(|| ApiError::not_found("VAULT_NOT_FOUND", "Vault not found"))?;
+
+    let vault_val: serde_json::Value = serde_json::from_str(&rec.vault_blob_json)
+        .map_err(|_| ApiError::internal("CORRUPT_VAULT", "Stored encrypted vault corrupt"))?;
+    Ok(HttpResponse::Ok().json(VaultSyncEntry {
+        vault_id: rec.vault_id,
+        parent_vault_id: rec.parent_vault_id,
+        revision: rec.revision,
+        updated_by_device_id: rec.updated_by_device_id,
+        created_at: rec.created_at,
+        updated_at: rec.updated_at,
+        deleted_at: rec.deleted_at,
+        vault: vault_val,
+    }))
 }
 
 #[delete("/vaults/{vault_id}")]
@@ -770,52 +594,35 @@ async fn delete_vault(
     user: AuthenticatedUser,
     path: web::Path<String>,
     state: web::Data<AppState>,
-) -> HttpResponse {
-    let caller_device_id = match require_trusted_device(&user, &state.db).await {
-        Ok(id) => id,
-        Err(resp) => return *resp,
-    };
+) -> ApiResult<HttpResponse> {
+    let caller_device_id = require_trusted_device(&user, &state.db).await?;
 
     let vault_id = path.into_inner();
     let now = chrono::Utc::now().timestamp();
-    match state
+    let new_rev = state
         .db
         .soft_delete_encrypted_vault(&user.user_id, &vault_id, &caller_device_id, now)
         .await
-    {
-        Ok(Some(new_rev)) => {
-            let sync_event = VaultRelayEvent::VaultUpdated {
-                vault_id: vault_id.clone(),
-                user_id: user.user_id,
-                parent_vault_id: None,
-                revision: new_rev,
-                updated_by_device_id: caller_device_id,
-                updated_at: now,
-                deleted: true,
-            };
-            if let Err(err) = publish_iggy_event(&state.sync_producer, &sync_event).await {
-                warn!(vault_id = %vault_id, "Vault soft-deleted in ScramDB; real-time Iggy push degraded: {:?}", err.status());
-            }
-            HttpResponse::Ok().json(serde_json::json!({
-                "vault_id": vault_id,
-                "revision": new_rev,
-                "deleted": true
-            }))
-        }
-        Ok(None) => err_json(
-            actix_web::http::StatusCode::NOT_FOUND,
-            "VAULT_NOT_FOUND",
-            "Vault not found",
-        ),
-        Err(err) => {
-            error!("ScramDB soft_delete_encrypted_vault failed: {err}");
-            err_json(
-                actix_web::http::StatusCode::SERVICE_UNAVAILABLE,
-                "DB_UNAVAILABLE",
-                "Database unavailable",
-            )
-        }
+        .map_err(|e| db_unavailable("ScramDB soft_delete_encrypted_vault failed", e))?
+        .ok_or_else(|| ApiError::not_found("VAULT_NOT_FOUND", "Vault not found"))?;
+
+    let sync_event = VaultRelayEvent::VaultUpdated {
+        vault_id: vault_id.clone(),
+        user_id: user.user_id,
+        parent_vault_id: None,
+        revision: new_rev,
+        updated_by_device_id: caller_device_id,
+        updated_at: now,
+        deleted: true,
+    };
+    if let Err(err) = publish_iggy_event(&state.sync_producer, &sync_event).await {
+        warn!(vault_id = %vault_id, "Vault soft-deleted in ScramDB; real-time Iggy push degraded: {:?}", err.status());
     }
+    Ok(HttpResponse::Ok().json(serde_json::json!({
+        "vault_id": vault_id,
+        "revision": new_rev,
+        "deleted": true
+    })))
 }
 
 #[put("/chunks/{blob_id}")]
@@ -824,98 +631,65 @@ async fn upload_chunk(
     path: web::Path<String>,
     req: web::Json<UploadChunkRequest>,
     state: web::Data<AppState>,
-) -> HttpResponse {
-    if let Err(resp) = require_trusted_device(&user, &state.db).await {
-        return *resp;
-    }
+) -> ApiResult<HttpResponse> {
+    require_trusted_device(&user, &state.db).await?;
 
     let blob_id = path.into_inner();
     let payload = req.into_inner();
-    if blob_id.trim().is_empty()
-        || blob_id.len() != 64
-        || payload.vault_id.trim().is_empty()
-        || payload.vault_id.len() > 128
-        || payload.chunk.file_id.trim().is_empty()
-        || payload.chunk.file_id.len() > 128
-    {
-        return err_json(
-            actix_web::http::StatusCode::BAD_REQUEST,
-            "INVALID_CHUNK",
-            "Invalid blob_id, vault_id, or file_id",
-        );
-    }
+    let ctx = ctx_for_user(&user.user_id);
+
+    RulePipeline::new()
+        .add_rule(ChunkMetadataRule)
+        .evaluate(
+            &ChunkUploadInput {
+                blob_id: &blob_id,
+                vault_id: &payload.vault_id,
+                file_id: &payload.chunk.file_id,
+            },
+            &ctx,
+        )
+        .await?;
+
     let max_b64_len = (MAX_ENCRYPTED_CHUNK_BYTES / 3).saturating_mul(4) + 16;
     if payload.chunk.ciphertext_b64.len() > max_b64_len {
-        return err_json(
-            actix_web::http::StatusCode::PAYLOAD_TOO_LARGE,
+        return Err(ApiError::payload_too_large(
             "CHUNK_TOO_LARGE",
             "Encrypted chunk ciphertext exceeds size limit",
-        );
+        ));
     }
 
-    match state.db.count_user_chunks(&user.user_id).await {
-        Ok(cnt) if cnt >= MAX_CHUNKS_PER_USER => {
-            return err_json(
-                actix_web::http::StatusCode::TOO_MANY_REQUESTS,
-                "CHUNK_QUOTA_EXCEEDED",
-                "Maximum encrypted chunks per user reached",
-            );
-        }
-        Ok(_) => {}
-        Err(err) => {
-            error!("ScramDB count_user_chunks failed: {err}");
-            return err_json(
-                actix_web::http::StatusCode::SERVICE_UNAVAILABLE,
-                "DB_UNAVAILABLE",
-                "Database unavailable",
-            );
-        }
+    let cnt = state
+        .db
+        .count_user_chunks(&user.user_id)
+        .await
+        .map_err(|e| db_unavailable("ScramDB count_user_chunks failed", e))?;
+    if cnt >= MAX_CHUNKS_PER_USER {
+        return Err(ApiError::too_many_requests(
+            "CHUNK_QUOTA_EXCEEDED",
+            "Maximum encrypted chunks per user reached",
+        ));
     }
 
-    let Ok(ct_bytes) = BASE64.decode(&payload.chunk.ciphertext_b64) else {
-        return err_json(
-            actix_web::http::StatusCode::BAD_REQUEST,
-            "INVALID_CHUNK",
-            "Invalid chunk base64 ciphertext",
-        );
-    };
+    let ct_bytes = BASE64
+        .decode(&payload.chunk.ciphertext_b64)
+        .map_err(|_| ApiError::bad_request("INVALID_CHUNK", "Invalid chunk base64 ciphertext"))?;
     if sha256_hex(&ct_bytes) != blob_id {
-        return err_json(
-            actix_web::http::StatusCode::BAD_REQUEST,
+        return Err(ApiError::bad_request(
             "BLOB_DIGEST_MISMATCH",
             "blob_id must match SHA-256 hex digest of chunk ciphertext",
-        );
+        ));
     }
 
-    let Ok(chunk_json) = serde_json::to_string(&payload.chunk) else {
-        return err_json(
-            actix_web::http::StatusCode::BAD_REQUEST,
-            "INVALID_CHUNK",
-            "Failed to serialize encrypted chunk",
-        );
-    };
+    let chunk_json = serde_json::to_string(&payload.chunk)
+        .map_err(|_| ApiError::bad_request("INVALID_CHUNK", "Failed to serialize encrypted chunk"))?;
     if chunk_json.len() > MAX_ENCRYPTED_CHUNK_BYTES {
-        return err_json(
-            actix_web::http::StatusCode::PAYLOAD_TOO_LARGE,
-            "CHUNK_TOO_LARGE",
-            "Encrypted chunk exceeds size limit",
-        );
+        return Err(ApiError::payload_too_large("CHUNK_TOO_LARGE", "Encrypted chunk exceeds size limit"));
     }
 
-    let Ok(chunk_index) = i32::try_from(payload.chunk.index) else {
-        return err_json(
-            actix_web::http::StatusCode::BAD_REQUEST,
-            "INVALID_CHUNK",
-            "chunk.index out of range",
-        );
-    };
-    let Ok(size_bytes) = i64::try_from(ct_bytes.len()) else {
-        return err_json(
-            actix_web::http::StatusCode::BAD_REQUEST,
-            "INVALID_CHUNK",
-            "chunk size out of range",
-        );
-    };
+    let chunk_index = i32::try_from(payload.chunk.index)
+        .map_err(|_| ApiError::bad_request("INVALID_CHUNK", "chunk.index out of range"))?;
+    let size_bytes = i64::try_from(ct_bytes.len())
+        .map_err(|_| ApiError::bad_request("INVALID_CHUNK", "chunk size out of range"))?;
 
     let rec = EncryptedChunkRecord {
         user_id: user.user_id,
@@ -928,27 +702,17 @@ async fn upload_chunk(
         created_at: chrono::Utc::now().timestamp(),
     };
 
-    match state.db.put_encrypted_chunk(&rec).await {
-        Ok(()) => HttpResponse::Created().json(serde_json::json!({
-            "blob_id": blob_id,
-            "vault_id": payload.vault_id,
-            "file_id": rec.file_id,
-            "chunk_index": chunk_index
-        })),
-        Err(DbError::Conflict(msg)) => err_json(
-            actix_web::http::StatusCode::CONFLICT,
-            "CHUNK_CONFLICT",
-            &msg,
-        ),
-        Err(err) => {
-            error!("ScramDB put_encrypted_chunk failed: {err}");
-            err_json(
-                actix_web::http::StatusCode::SERVICE_UNAVAILABLE,
-                "DB_UNAVAILABLE",
-                "Database unavailable",
-            )
-        }
-    }
+    state.db.put_encrypted_chunk(&rec).await.map_err(|err| match err {
+        DbError::Conflict(msg) => ApiError::conflict("CHUNK_CONFLICT", msg),
+        other => db_unavailable("ScramDB put_encrypted_chunk failed", other),
+    })?;
+
+    Ok(HttpResponse::Created().json(serde_json::json!({
+        "blob_id": blob_id,
+        "vault_id": payload.vault_id,
+        "file_id": rec.file_id,
+        "chunk_index": chunk_index
+    })))
 }
 
 #[get("/chunks/{blob_id}")]
@@ -956,53 +720,35 @@ async fn get_chunk(
     user: AuthenticatedUser,
     path: web::Path<String>,
     state: web::Data<AppState>,
-) -> HttpResponse {
-    if let Err(resp) = require_trusted_device(&user, &state.db).await {
-        return *resp;
-    }
+) -> ApiResult<HttpResponse> {
+    require_trusted_device(&user, &state.db).await?;
 
     let blob_id = path.into_inner();
-    match state.db.get_encrypted_chunk(&user.user_id, &blob_id).await {
-        Ok(Some(rec)) => match serde_json::from_str::<serde_json::Value>(&rec.chunk_json) {
-            Ok(chunk_val) => HttpResponse::Ok().json(serde_json::json!({
-                "blob_id": rec.blob_id,
-                "vault_id": rec.vault_id,
-                "file_id": rec.file_id,
-                "chunk": chunk_val
-            })),
-            Err(_) => err_json(
-                actix_web::http::StatusCode::INTERNAL_SERVER_ERROR,
-                "CORRUPT_CHUNK",
-                "Stored encrypted chunk corrupt",
-            ),
-        },
-        Ok(None) => err_json(
-            actix_web::http::StatusCode::NOT_FOUND,
-            "CHUNK_NOT_FOUND",
-            "Encrypted chunk not found",
-        ),
-        Err(err) => {
-            error!("ScramDB get_encrypted_chunk failed: {err}");
-            err_json(
-                actix_web::http::StatusCode::SERVICE_UNAVAILABLE,
-                "DB_UNAVAILABLE",
-                "Database unavailable",
-            )
-        }
-    }
+    let rec = state
+        .db
+        .get_encrypted_chunk(&user.user_id, &blob_id)
+        .await
+        .map_err(|e| db_unavailable("ScramDB get_encrypted_chunk failed", e))?
+        .ok_or_else(|| ApiError::not_found("CHUNK_NOT_FOUND", "Encrypted chunk not found"))?;
+
+    let chunk_val: serde_json::Value = serde_json::from_str(&rec.chunk_json)
+        .map_err(|_| ApiError::internal("CORRUPT_CHUNK", "Stored encrypted chunk corrupt"))?;
+    Ok(HttpResponse::Ok().json(serde_json::json!({
+        "blob_id": rec.blob_id,
+        "vault_id": rec.vault_id,
+        "file_id": rec.file_id,
+        "chunk": chunk_val
+    })))
 }
 
 #[get("/health")]
-async fn health(state: web::Data<AppState>) -> HttpResponse {
-    if let Err(err) = state.db.ping().await {
-        error!("ScramDB health ping failed: {err}");
-        return err_json(
-            actix_web::http::StatusCode::SERVICE_UNAVAILABLE,
-            "DB_UNAVAILABLE",
-            "Database unavailable",
-        );
-    }
-    HttpResponse::Ok().json(serde_json::json!({ "status": "ok" }))
+async fn health(state: web::Data<AppState>) -> ApiResult<HttpResponse> {
+    state
+        .db
+        .ping()
+        .await
+        .map_err(|e| db_unavailable("ScramDB health ping failed", e))?;
+    Ok(HttpResponse::Ok().json(serde_json::json!({ "status": "ok" })))
 }
 
 async fn init_topic_producer(

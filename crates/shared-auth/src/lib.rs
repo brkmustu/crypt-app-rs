@@ -36,6 +36,158 @@ pub enum AuthError {
     Unauthorized,
 }
 
+#[cfg(feature = "actix")]
+pub mod api_error {
+    use actix_web::{HttpResponse, ResponseError, http::StatusCode};
+    use clrinf_core::{BusinessRuleViolation, ErrorEnvelope, RequestContext};
+    use serde::Serialize;
+
+    pub type ApiResult<T> = Result<T, ApiError>;
+
+    #[derive(Debug, Serialize)]
+    struct WireError<'a> {
+        error: &'a str,
+        code: &'a str,
+        correlation_id: &'a str,
+        retryable: bool,
+    }
+
+    #[derive(Debug)]
+    pub struct ApiError {
+        status: StatusCode,
+        envelope: Box<ErrorEnvelope>,
+    }
+
+    impl std::fmt::Display for ApiError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "[{}] {}", self.envelope.error_code, self.envelope.message)
+        }
+    }
+
+    impl std::error::Error for ApiError {}
+
+    impl ResponseError for ApiError {
+        fn status_code(&self) -> StatusCode {
+            self.status
+        }
+
+        fn error_response(&self) -> HttpResponse {
+            HttpResponse::build(self.status).json(WireError {
+                error: &self.envelope.message,
+                code: &self.envelope.error_code,
+                correlation_id: &self.envelope.correlation_id,
+                retryable: self.envelope.retryable,
+            })
+        }
+    }
+
+    /// Builds a valid [`RequestContext`] from an arbitrary actor identifier.
+    pub fn ctx_for_user(user_id: &str) -> RequestContext {
+        let sanitized: String = user_id
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '-'))
+            .take(128)
+            .collect();
+        let tenant = if sanitized.is_empty() {
+            "crypt-user"
+        } else {
+            sanitized.as_str()
+        };
+        RequestContext::root(tenant).unwrap_or_else(|_| {
+            RequestContext::root("crypt-user").expect("static tenant id must be valid")
+        })
+    }
+
+    impl ApiError {
+        pub fn with_ctx(
+            ctx: &RequestContext,
+            status: StatusCode,
+            code: impl Into<String>,
+            message: impl Into<String>,
+            retryable: bool,
+        ) -> Self {
+            let code = code.into();
+            let message = message.into();
+            let envelope = ErrorEnvelope::new(ctx, code, message.clone(), retryable)
+                .unwrap_or_else(|_| {
+                    let fallback = ctx_for_user("crypt-user");
+                    ErrorEnvelope::new(&fallback, "INTERNAL_ERROR", message, retryable)
+                        .expect("fallback error envelope must be valid")
+                });
+            Self {
+                status,
+                envelope: Box::new(envelope),
+            }
+        }
+
+        pub fn new(status: StatusCode, code: impl Into<String>, message: impl Into<String>) -> Self {
+            let ctx = ctx_for_user("crypt-service");
+            Self::with_ctx(&ctx, status, code, message, status.is_server_error())
+        }
+
+        pub fn bad_request(code: impl Into<String>, message: impl Into<String>) -> Self {
+            Self::new(StatusCode::BAD_REQUEST, code, message)
+        }
+
+        pub fn unauthorized(code: impl Into<String>, message: impl Into<String>) -> Self {
+            Self::new(StatusCode::UNAUTHORIZED, code, message)
+        }
+
+        pub fn forbidden(code: impl Into<String>, message: impl Into<String>) -> Self {
+            Self::new(StatusCode::FORBIDDEN, code, message)
+        }
+
+        pub fn not_found(code: impl Into<String>, message: impl Into<String>) -> Self {
+            Self::new(StatusCode::NOT_FOUND, code, message)
+        }
+
+        pub fn conflict(code: impl Into<String>, message: impl Into<String>) -> Self {
+            Self::new(StatusCode::CONFLICT, code, message)
+        }
+
+        pub fn payload_too_large(code: impl Into<String>, message: impl Into<String>) -> Self {
+            Self::new(StatusCode::PAYLOAD_TOO_LARGE, code, message)
+        }
+
+        pub fn too_many_requests(code: impl Into<String>, message: impl Into<String>) -> Self {
+            Self::new(StatusCode::TOO_MANY_REQUESTS, code, message)
+        }
+
+        pub fn service_unavailable(code: impl Into<String>, message: impl Into<String>) -> Self {
+            Self::new(StatusCode::SERVICE_UNAVAILABLE, code, message)
+        }
+
+        pub fn internal(code: impl Into<String>, message: impl Into<String>) -> Self {
+            Self::new(StatusCode::INTERNAL_SERVER_ERROR, code, message)
+        }
+
+        pub fn from_violation(violation: BusinessRuleViolation, status: StatusCode) -> Self {
+            Self::new(status, violation.error_code, violation.message)
+        }
+
+        pub fn status(&self) -> StatusCode {
+            self.status
+        }
+
+        pub fn code(&self) -> &str {
+            &self.envelope.error_code
+        }
+
+        pub fn message(&self) -> &str {
+            &self.envelope.message
+        }
+    }
+
+    impl From<BusinessRuleViolation> for ApiError {
+        fn from(value: BusinessRuleViolation) -> Self {
+            Self::from_violation(value, StatusCode::BAD_REQUEST)
+        }
+    }
+}
+
+#[cfg(feature = "actix")]
+pub use api_error::{ApiError, ApiResult, ctx_for_user};
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Claims {
     pub sub: String,

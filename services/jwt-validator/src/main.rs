@@ -1,7 +1,7 @@
 use std::env;
 
-use actix_web::{App, HttpResponse, HttpServer, get, web};
-use shared_auth::{AuthenticatedUser, JwtVerifier};
+use actix_web::{App, HttpResponse, HttpServer, get, http::StatusCode, web};
+use shared_auth::{ApiError, ApiResult, AuthenticatedUser, JwtVerifier, ctx_for_user};
 use shared_db::DbStore;
 use tracing::{error, info, warn};
 
@@ -15,7 +15,8 @@ async fn verify(
     req: actix_web::HttpRequest,
     user: AuthenticatedUser,
     state: web::Data<ValidatorState>,
-) -> HttpResponse {
+) -> ApiResult<HttpResponse> {
+    let ctx = ctx_for_user(&user.user_id);
     let original_uri = req
         .headers()
         .get("X-Original-URI")
@@ -24,49 +25,34 @@ async fn verify(
     if (original_uri.starts_with("/api/vault/") || original_uri.starts_with("/ws/vault/"))
         && user.device_id.is_none()
     {
-        return HttpResponse::Forbidden().json(serde_json::json!({
-            "error": "Device-bound PoP token required for vault endpoints",
-            "code": "DEVICE_TOKEN_REQUIRED"
-        }));
+        return Err(ApiError::with_ctx(
+            &ctx,
+            StatusCode::FORBIDDEN,
+            "DEVICE_TOKEN_REQUIRED",
+            "Device-bound PoP token required for vault endpoints",
+            false,
+        ));
     }
 
     if let Some(db) = &state.db {
         let now = chrono::Utc::now().timestamp();
-        match db.is_jti_revoked(&user.session_id, now).await {
-            Ok(true) => {
-                warn!(session_id = %user.session_id, "Rejected revoked JWT in jwt-validator");
-                return HttpResponse::Unauthorized().json(serde_json::json!({
-                    "error": "Token has been revoked",
-                    "code": "TOKEN_REVOKED"
-                }));
-            }
-            Err(err) => {
-                error!("ScramDB revocation lookup failed: {err}");
-                return HttpResponse::Unauthorized().json(serde_json::json!({
-                    "error": "Session verification unavailable",
-                    "code": "UNAUTHORIZED"
-                }));
-            }
-            Ok(false) => {}
+        let revoked = db.is_jti_revoked(&user.session_id, now).await.map_err(|err| {
+            error!("ScramDB revocation lookup failed: {err}");
+            ApiError::with_ctx(&ctx, StatusCode::UNAUTHORIZED, "UNAUTHORIZED", "Session verification unavailable", true)
+        })?;
+        if revoked {
+            warn!(session_id = %user.session_id, "Rejected revoked JWT in jwt-validator");
+            return Err(ApiError::with_ctx(&ctx, StatusCode::UNAUTHORIZED, "TOKEN_REVOKED", "Token has been revoked", false));
         }
 
         if let Some(device_id) = &user.device_id {
-            match db.is_device_trusted(&user.user_id, device_id).await {
-                Ok(true) => {}
-                Ok(false) => {
-                    warn!(user_id = %user.user_id, device_id = %device_id, "Rejected untrusted or revoked device token");
-                    return HttpResponse::Unauthorized().json(serde_json::json!({
-                        "error": "Device is no longer trusted",
-                        "code": "DEVICE_UNTRUSTED"
-                    }));
-                }
-                Err(err) => {
-                    error!("ScramDB device lookup failed: {err}");
-                    return HttpResponse::Unauthorized().json(serde_json::json!({
-                        "error": "Device verification unavailable",
-                        "code": "UNAUTHORIZED"
-                    }));
-                }
+            let trusted = db.is_device_trusted(&user.user_id, device_id).await.map_err(|err| {
+                error!("ScramDB device lookup failed: {err}");
+                ApiError::with_ctx(&ctx, StatusCode::UNAUTHORIZED, "UNAUTHORIZED", "Device verification unavailable", true)
+            })?;
+            if !trusted {
+                warn!(user_id = %user.user_id, device_id = %device_id, "Rejected untrusted or revoked device token");
+                return Err(ApiError::with_ctx(&ctx, StatusCode::UNAUTHORIZED, "DEVICE_UNTRUSTED", "Device is no longer trusted", false));
             }
         }
     }
@@ -78,7 +64,7 @@ async fn verify(
     if let Some(device_id) = user.device_id {
         builder.insert_header(("X-Auth-Device", device_id));
     }
-    builder.finish()
+    Ok(builder.finish())
 }
 
 #[get("/health")]
