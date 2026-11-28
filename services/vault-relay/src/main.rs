@@ -1,11 +1,16 @@
 mod ws;
 
 use std::env;
+use std::future::IntoFuture;
 use std::sync::Arc;
 use std::time::Duration;
 
-use actix_web::{App, HttpResponse, HttpServer, delete, get, post, put, web};
 use async_trait::async_trait;
+use axum::extract::{DefaultBodyLimit, FromRef, Path, Query, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post, put};
+use axum::{Json, Router};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use clrinf_core::{BusinessRule, RulePipeline, RuleResult};
 use futures_util::StreamExt;
@@ -35,10 +40,38 @@ const MAX_CHUNKS_PER_USER: i64 = 5000;
 const MAX_PENDING_TRANSFERS_PER_USER: i64 = 200;
 const SWEEPER_INTERVAL_SECS: u64 = 60;
 
+#[derive(Clone)]
 struct AppState {
     db: DbStore,
     transfers_producer: Arc<IggyProducer>,
     sync_producer: Arc<IggyProducer>,
+    verifier: JwtVerifier,
+    ws_manager: DeviceWsManager,
+    origins: OriginAllowlist,
+}
+
+impl FromRef<AppState> for JwtVerifier {
+    fn from_ref(state: &AppState) -> Self {
+        state.verifier.clone()
+    }
+}
+
+impl FromRef<AppState> for DeviceWsManager {
+    fn from_ref(state: &AppState) -> Self {
+        state.ws_manager.clone()
+    }
+}
+
+impl FromRef<AppState> for OriginAllowlist {
+    fn from_ref(state: &AppState) -> Self {
+        state.origins.clone()
+    }
+}
+
+impl FromRef<AppState> for DbStore {
+    fn from_ref(state: &AppState) -> Self {
+        state.db.clone()
+    }
 }
 
 #[derive(Deserialize)]
@@ -228,15 +261,13 @@ async fn publish_iggy_event(producer: &IggyProducer, event: &VaultRelayEvent) ->
     Ok(())
 }
 
-#[post("/transfers")]
 async fn submit_transfer(
     user: AuthenticatedUser,
-    req: web::Json<TransferEnvelope>,
-    state: web::Data<AppState>,
-) -> ApiResult<HttpResponse> {
+    State(state): State<AppState>,
+    Json(envelope): Json<TransferEnvelope>,
+) -> ApiResult<Response> {
     let caller_device_id = require_trusted_device(&user, &state.db).await?;
 
-    let envelope = req.into_inner();
     if envelope.user_id != user.user_id || envelope.sender_device_id != caller_device_id {
         return Err(ApiError::forbidden(
             "SENDER_MISMATCH",
@@ -329,18 +360,21 @@ async fn submit_transfer(
     }
 
     info!(transfer_id = %rec.transfer_id, "Queued Zero-Knowledge device transfer");
-    Ok(HttpResponse::Accepted().json(serde_json::json!({
-        "transfer_id": rec.transfer_id,
-        "status": "queued",
-        "expires_at": rec.expires_at
-    })))
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(serde_json::json!({
+            "transfer_id": rec.transfer_id,
+            "status": "queued",
+            "expires_at": rec.expires_at
+        })),
+    )
+        .into_response())
 }
 
-#[get("/transfers/pending")]
 async fn list_pending_transfers(
     user: AuthenticatedUser,
-    state: web::Data<AppState>,
-) -> ApiResult<HttpResponse> {
+    State(state): State<AppState>,
+) -> ApiResult<Response> {
     let caller_device_id = require_trusted_device(&user, &state.db).await?;
 
     let now = chrono::Utc::now().timestamp();
@@ -357,18 +391,16 @@ async fn list_pending_transfers(
         }
     }
 
-    Ok(HttpResponse::Ok().json(serde_json::json!({ "transfers": transfers })))
+    Ok(Json(serde_json::json!({ "transfers": transfers })).into_response())
 }
 
-#[get("/transfers/{transfer_id}")]
 async fn get_transfer(
     user: AuthenticatedUser,
-    path: web::Path<String>,
-    state: web::Data<AppState>,
-) -> ApiResult<HttpResponse> {
+    Path(transfer_id): Path<String>,
+    State(state): State<AppState>,
+) -> ApiResult<Response> {
     let caller_device_id = require_trusted_device(&user, &state.db).await?;
 
-    let transfer_id = path.into_inner();
     let now = chrono::Utc::now().timestamp();
     let row = state
         .db
@@ -379,20 +411,17 @@ async fn get_transfer(
 
     let env_val: serde_json::Value = serde_json::from_str(&row.envelope_json)
         .map_err(|_| ApiError::internal("CORRUPT_MAILBOX", "Stored envelope corrupt"))?;
-    Ok(HttpResponse::Ok().json(serde_json::json!({ "transfer": env_val })))
+    Ok(Json(serde_json::json!({ "transfer": env_val })).into_response())
 }
 
-#[post("/transfers/{transfer_id}/ack")]
 async fn ack_transfer(
     user: AuthenticatedUser,
-    path: web::Path<String>,
-    req: web::Json<DeliveryAck>,
-    state: web::Data<AppState>,
-) -> ApiResult<HttpResponse> {
+    Path(transfer_id): Path<String>,
+    State(state): State<AppState>,
+    Json(ack): Json<DeliveryAck>,
+) -> ApiResult<Response> {
     let caller_device_id = require_trusted_device(&user, &state.db).await?;
 
-    let transfer_id = path.into_inner();
-    let ack = req.into_inner();
     if ack.transfer_id != transfer_id
         || ack.user_id != user.user_id
         || ack.recipient_device_id != caller_device_id
@@ -436,23 +465,21 @@ async fn ack_transfer(
     }
 
     info!(transfer_id = %transfer_id, recipient_device_id = %caller_device_id, "Purged acknowledged transfer from mailbox");
-    Ok(HttpResponse::Ok().json(serde_json::json!({
+    Ok(Json(serde_json::json!({
         "transfer_id": transfer_id,
         "status": "acknowledged_and_purged"
-    })))
+    }))
+    .into_response())
 }
 
-#[put("/vaults/{vault_id}")]
 async fn upsert_vault(
     user: AuthenticatedUser,
-    path: web::Path<String>,
-    req: web::Json<UpsertVaultRequest>,
-    state: web::Data<AppState>,
-) -> ApiResult<HttpResponse> {
+    Path(vault_id): Path<String>,
+    State(state): State<AppState>,
+    Json(payload): Json<UpsertVaultRequest>,
+) -> ApiResult<Response> {
     let caller_device_id = require_trusted_device(&user, &state.db).await?;
 
-    let vault_id = path.into_inner();
-    let payload = req.into_inner();
     let vault = payload.vault;
     let ctx = ctx_for_user(&user.user_id);
 
@@ -519,19 +546,19 @@ async fn upsert_vault(
         warn!(vault_id = %saved.vault_id, "Vault persisted in ScramDB; real-time Iggy push degraded: {:?}", err.status());
     }
 
-    Ok(HttpResponse::Ok().json(serde_json::json!({
+    Ok(Json(serde_json::json!({
         "vault_id": saved.vault_id,
         "revision": saved.revision,
         "updated_at": saved.updated_at
-    })))
+    }))
+    .into_response())
 }
 
-#[get("/vaults")]
 async fn list_vaults(
     user: AuthenticatedUser,
-    query: web::Query<ListVaultsQuery>,
-    state: web::Data<AppState>,
-) -> ApiResult<HttpResponse> {
+    Query(query): Query<ListVaultsQuery>,
+    State(state): State<AppState>,
+) -> ApiResult<Response> {
     require_trusted_device(&user, &state.db).await?;
 
     let records = state
@@ -556,18 +583,16 @@ async fn list_vaults(
         }
     }
 
-    Ok(HttpResponse::Ok().json(serde_json::json!({ "vaults": vaults })))
+    Ok(Json(serde_json::json!({ "vaults": vaults })).into_response())
 }
 
-#[get("/vaults/{vault_id}")]
 async fn get_vault(
     user: AuthenticatedUser,
-    path: web::Path<String>,
-    state: web::Data<AppState>,
-) -> ApiResult<HttpResponse> {
+    Path(vault_id): Path<String>,
+    State(state): State<AppState>,
+) -> ApiResult<Response> {
     require_trusted_device(&user, &state.db).await?;
 
-    let vault_id = path.into_inner();
     let rec = state
         .db
         .get_encrypted_vault(&user.user_id, &vault_id)
@@ -577,7 +602,7 @@ async fn get_vault(
 
     let vault_val: serde_json::Value = serde_json::from_str(&rec.vault_blob_json)
         .map_err(|_| ApiError::internal("CORRUPT_VAULT", "Stored encrypted vault corrupt"))?;
-    Ok(HttpResponse::Ok().json(VaultSyncEntry {
+    Ok(Json(VaultSyncEntry {
         vault_id: rec.vault_id,
         parent_vault_id: rec.parent_vault_id,
         revision: rec.revision,
@@ -586,18 +611,17 @@ async fn get_vault(
         updated_at: rec.updated_at,
         deleted_at: rec.deleted_at,
         vault: vault_val,
-    }))
+    })
+    .into_response())
 }
 
-#[delete("/vaults/{vault_id}")]
 async fn delete_vault(
     user: AuthenticatedUser,
-    path: web::Path<String>,
-    state: web::Data<AppState>,
-) -> ApiResult<HttpResponse> {
+    Path(vault_id): Path<String>,
+    State(state): State<AppState>,
+) -> ApiResult<Response> {
     let caller_device_id = require_trusted_device(&user, &state.db).await?;
 
-    let vault_id = path.into_inner();
     let now = chrono::Utc::now().timestamp();
     let new_rev = state
         .db
@@ -618,24 +642,22 @@ async fn delete_vault(
     if let Err(err) = publish_iggy_event(&state.sync_producer, &sync_event).await {
         warn!(vault_id = %vault_id, "Vault soft-deleted in ScramDB; real-time Iggy push degraded: {:?}", err.status());
     }
-    Ok(HttpResponse::Ok().json(serde_json::json!({
+    Ok(Json(serde_json::json!({
         "vault_id": vault_id,
         "revision": new_rev,
         "deleted": true
-    })))
+    }))
+    .into_response())
 }
 
-#[put("/chunks/{blob_id}")]
 async fn upload_chunk(
     user: AuthenticatedUser,
-    path: web::Path<String>,
-    req: web::Json<UploadChunkRequest>,
-    state: web::Data<AppState>,
-) -> ApiResult<HttpResponse> {
+    Path(blob_id): Path<String>,
+    State(state): State<AppState>,
+    Json(payload): Json<UploadChunkRequest>,
+) -> ApiResult<Response> {
     require_trusted_device(&user, &state.db).await?;
 
-    let blob_id = path.into_inner();
-    let payload = req.into_inner();
     let ctx = ctx_for_user(&user.user_id);
 
     RulePipeline::new()
@@ -707,23 +729,25 @@ async fn upload_chunk(
         other => db_unavailable("ScramDB put_encrypted_chunk failed", other),
     })?;
 
-    Ok(HttpResponse::Created().json(serde_json::json!({
-        "blob_id": blob_id,
-        "vault_id": payload.vault_id,
-        "file_id": rec.file_id,
-        "chunk_index": chunk_index
-    })))
+    Ok((
+        StatusCode::CREATED,
+        Json(serde_json::json!({
+            "blob_id": blob_id,
+            "vault_id": payload.vault_id,
+            "file_id": rec.file_id,
+            "chunk_index": chunk_index
+        })),
+    )
+        .into_response())
 }
 
-#[get("/chunks/{blob_id}")]
 async fn get_chunk(
     user: AuthenticatedUser,
-    path: web::Path<String>,
-    state: web::Data<AppState>,
-) -> ApiResult<HttpResponse> {
+    Path(blob_id): Path<String>,
+    State(state): State<AppState>,
+) -> ApiResult<Response> {
     require_trusted_device(&user, &state.db).await?;
 
-    let blob_id = path.into_inner();
     let rec = state
         .db
         .get_encrypted_chunk(&user.user_id, &blob_id)
@@ -733,22 +757,22 @@ async fn get_chunk(
 
     let chunk_val: serde_json::Value = serde_json::from_str(&rec.chunk_json)
         .map_err(|_| ApiError::internal("CORRUPT_CHUNK", "Stored encrypted chunk corrupt"))?;
-    Ok(HttpResponse::Ok().json(serde_json::json!({
+    Ok(Json(serde_json::json!({
         "blob_id": rec.blob_id,
         "vault_id": rec.vault_id,
         "file_id": rec.file_id,
         "chunk": chunk_val
-    })))
+    }))
+    .into_response())
 }
 
-#[get("/health")]
-async fn health(state: web::Data<AppState>) -> ApiResult<HttpResponse> {
+async fn health(State(state): State<AppState>) -> ApiResult<Response> {
     state
         .db
         .ping()
         .await
         .map_err(|e| db_unavailable("ScramDB health ping failed", e))?;
-    Ok(HttpResponse::Ok().json(serde_json::json!({ "status": "ok" })))
+    Ok(Json(serde_json::json!({ "status": "ok" })).into_response())
 }
 
 async fn init_topic_producer(
@@ -933,15 +957,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     sync_consumer_client.connect().await?;
 
     let ws_manager = DeviceWsManager::new();
-    let ws_manager_data = web::Data::new(ws_manager.clone());
-    let verifier_data = web::Data::new(verifier);
-    let origins_data = web::Data::new(origins);
-    let db_data = web::Data::new(db.clone());
-    let app_state = web::Data::new(AppState {
+    let app_state = AppState {
         db: db.clone(),
         transfers_producer,
         sync_producer,
-    });
+        verifier,
+        ws_manager: ws_manager.clone(),
+        origins,
+    };
 
     let sweeper_db = db;
     tokio::spawn(async move {
@@ -983,29 +1006,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         ws_manager,
     ));
 
-    let server = HttpServer::new(move || {
-        App::new()
-            .app_data(web::JsonConfig::default().limit(8 * 1024 * 1024))
-            .app_data(app_state.clone())
-            .app_data(ws_manager_data.clone())
-            .app_data(verifier_data.clone())
-            .app_data(origins_data.clone())
-            .app_data(db_data.clone())
-            .service(submit_transfer)
-            .service(list_pending_transfers)
-            .service(get_transfer)
-            .service(ack_transfer)
-            .service(upsert_vault)
-            .service(list_vaults)
-            .service(get_vault)
-            .service(delete_vault)
-            .service(upload_chunk)
-            .service(get_chunk)
-            .service(websocket)
-            .service(health)
-    })
-    .bind(&bind_addr)?
-    .run();
+    let app = Router::new()
+        .route("/transfers", post(submit_transfer))
+        .route("/transfers/pending", get(list_pending_transfers))
+        .route("/transfers/:transfer_id", get(get_transfer))
+        .route("/transfers/:transfer_id/ack", post(ack_transfer))
+        .route("/vaults/:vault_id", put(upsert_vault).get(get_vault).delete(delete_vault))
+        .route("/vaults", get(list_vaults))
+        .route("/chunks/:blob_id", put(upload_chunk).get(get_chunk))
+        .route("/ws", get(websocket))
+        .route("/health", get(health))
+        .layer(DefaultBodyLimit::max(8 * 1024 * 1024))
+        .with_state(app_state);
+
+    let listener = tokio::net::TcpListener::bind(&bind_addr).await?;
+    let server = axum::serve(listener, app).into_future();
 
     tokio::select! {
         res = server => res?,

@@ -1,88 +1,82 @@
-# A/B Deneyi Raporu: `sqlx` vs. `parsql 0.6.0` + `clrinf-core 0.1.1`
+# Adil A/B Deneyi Raporu (Axum 0.7): `sqlx` (`master`) vs. `parsql 0.6.0` + `clrinf 0.1.1` (`exp/parsql-clrinf-ab`)
 
 **Tarih:** 2026-11-28  
-**Baz (Kontrol) Dalı & Yedekler:** `master` (`2ce11e7`), `backup/sqlx-baseline` (`2ce11e7`), etiket `backup/pre-parsql-clrinf-ab` (`2ce11e7`)  
-**Deney Dalı:** `exp/parsql-clrinf-ab`  
+**Tarihsel Baz (Actix + `sqlx`):** `backup/sqlx-baseline` (`2ce11e7`), etiket `backup/pre-parsql-clrinf-ab` (`2ce11e7`)  
+**Adil Kontrol Dalı (Axum 0.7 + `sqlx`):** `master` (`dce81ed`)  
+**Deney Dalı (Axum 0.7 + `parsql 0.6.0` + `clrinf-core 0.1.1` + `clrinf-adapters 0.1.1`):** `exp/parsql-clrinf-ab`  
 
 ---
 
-## 1. Deney Kapsamı ve Değişmezlik Kuralları
+## 1. Deney Kapsamı ve Adil Karşılaştırma Kuralları
 
-Bu çalışma, `crypt-app-rs` projesinin hiçbir özelliğine, HTTP endpoint'ine, JSON wire kontratına, kriptografik invariant'ına (Matryoshka AEAD, Ed25519 PoP, TOFU bootstrap, `DeviceTrustCert`, SQLite AAD wrap) veya Faz 6 güvenlik sertleştirmesine dokunmadan; yalnızca:
+İlk turda deney dalı `actix-web` üzerinde `clrinf-core` + `parsql` ile, `master` ise `actix-web` + `sqlx` ile karşılaştırılmıştı. Ancak `clrinf-adapters = "0.1.1"` yalnızca **`axum 0.7`** hedeflediği için o karşılaştırmada adaptör katmanı devreye girememişti. Karşılaştırmanın tamamen adil olması için:
 
-1. Veri erişim katmanının (`crates/shared-db`, `crates/mobile-store`) `sqlx` yerine yerel Cargo registry'deki **`parsql = "0.6.0"`** (`scramdb-pool`, `deadpool-postgres`, `sqlite`) üzerine geçirilmesi,
-2. HTTP mikroservislerinin (`services/jwt-validator`, `services/key-gate`, `services/vault-relay`) ve `crates/shared-auth` köprüsünün hata zarflama ve iş kuralı doğrulama katmanlarının yerel registry'deki **`clrinf-core = "0.1.1"`** (`ErrorEnvelope`, `RequestContext`, `RulePipeline`, `BusinessRule`) + `clrinf.rules.toml` üzerine taşınması
-
-durumunda kod tabanının, bağımlılıkların, çalışma zamanı kararlılığının ve geliştirici deneyiminin nasıl değiştiğini nesnel olarak ölçmek için yapılmıştır.
+1. `backup/sqlx-baseline` (`2ce11e7`, Actix + `sqlx`) ve etiket `backup/pre-parsql-clrinf-ab` olduğu gibi korundu.
+2. `master` dalı tamamen **`axum 0.7`** üzerine taşındı (`dce81ed`) ve tüm çevrimdışı + canlı Docker E2E testlerinden geçirildi.
+3. `exp/parsql-clrinf-ab` dalı da **`axum 0.7`** + **`clrinf-adapters = "0.1.1"`** üzerine taşındı (`crates/shared-auth`, `services/jwt-validator`, `services/key-gate`, `services/vault-relay`), veri katmanı ise **`parsql = "0.6.0"`** (`scramdb-pool`, `deadpool-postgres`, `sqlite`) olarak tutuldu.
+4. Projenin hiçbir HTTP endpoint'ine, JSON wire kontratına, WebSocket/CSWSH davranışına, kriptografik invariant'ına (Matryoshka AEAD, Ed25519 PoP, TOFU bootstrap, `DeviceTrustCert`, SQLite AAD wrap) veya güvenlik kontrolüne dokunulmadı.
 
 ---
 
-## 2. Doğrulama Matrisi (Çevrimdışı + Canlı Docker E2E Tam Geçiş)
+## 2. Doğrulama Matrisi (Her İki Axum Dalında Çevrimdışı + Canlı E2E Tam Geçiş)
 
-| Kontrol | Durum | Gözlenen Sonuç |
+| Kontrol | `master` (`dce81ed` — Axum + `sqlx`) | `exp/parsql-clrinf-ab` (Axum + `parsql` + `clrinf`) |
 |---|---|---|
-| `cargo clippy --workspace --all-targets --locked --offline -- -D warnings` | **GEÇTİ** | 0 uyarı, 0 hata |
-| `cargo test --workspace --locked --offline` | **GEÇTİ** | **24 geçti, 0 başarısız** (`backend`: 5, `crypt-app-mobile`: 1, `mobile-store`: 3, `shared-auth`: 4, `vault-core`: 7, `vault-relay`: 3, `vault-wasm`: 1) |
-| `cargo build --bins --locked --offline` | **GEÇTİ** | `key-gate`, `jwt-validator`, `vault-relay`, `crypt-app-mobile` temiz derlendi |
-| `cargo test -p key-gate --test live_scramdb_e2e -- --ignored` | **GEÇTİ** | **9/9 canlı kontrol geçti (1,58 sn)** — ScramDB (`scramdb/scramdb:latest`) üzerinde TOFU, Ed25519 PoP, tek kullanımlık challenge replay koruması, `DeviceTrustCert`, `jwt-validator` 204/401, JTI iptali |
-| `cargo test -p vault-relay --test live_vault_relay_e2e -- --ignored` | **GEÇTİ** | **6/6 canlı kontrol geçti (6,86 sn)** — ScramDB + Apache Iggy (`apache/iggy:latest`) + CSWSH 403 doğrulaması + 2 seviyeli Matryoshka vault + parçalı dosya senkronizasyonu + `PushOnce` WS → `DeliveryAck` imha + cihaz iptali |
-| `cargo test -p mobile-store --test live_web_mobile_e2e -- --ignored` | **GEÇTİ** | **5/5 canlı kontrol geçti (3,49 sn)** — QR/SAS eşleşme + native Bearer WS + `parsql-sqlite` çevrimdışı outbox → ScramDB senkronizasyonu + Recovery Key açma + SQLite replay guard |
+| `cargo clippy --workspace --all-targets --locked --offline -- -D warnings` | **GEÇTİ** (0 uyarı, 0 hata) | **GEÇTİ** (0 uyarı, 0 hata) |
+| `cargo test --workspace --locked --offline` | **GEÇTİ** (**24 geçti, 0 başarısız**, 3 `#[ignore]`) | **GEÇTİ** (**24 geçti, 0 başarısız**, 3 `#[ignore]`) |
+| `cargo build --bins --locked --offline` | **GEÇTİ** (`jwt-validator`, `key-gate`, `vault-relay`) | **GEÇTİ** (`jwt-validator`, `key-gate`, `vault-relay`) |
+| `live_scramdb_e2e` (ScramDB üzerinde 9 canlı kontrol) | **GEÇTİ — 9/9 (1,65 sn)** | **GEÇTİ — 9/9 (1,65 sn)** |
+| `live_vault_relay_e2e` (ScramDB + Apache Iggy + WS + CSWSH 6 canlı kontrol) | **GEÇTİ — 6/6 (4,42 sn)** | **GEÇTİ — 6/6 (4,31 sn)** |
+| `live_web_mobile_e2e` (Web + Mobile + SQLite + Iggy 5 canlı kontrol) | **GEÇTİ — 5/5 (3,66 sn)** | **GEÇTİ — 5/5 (3,65 sn)** |
 
-> **Önemli çalışma zamanı gözlemi:** İlk canlı denemede izole ScramDB konteyneri sıfırlandıktan hemen sonra `key-gate` ve `jwt-validator` eşzamanlı başlatıldığında geçici `Database error: database error: db error` hatası gözlendi; konteyner sağlık beklemesi (`2 sn` yerleşme payı) + sıralı servis başlatması ile 3 E2E testinin tamamı sıfır hatayla geçti. Ek olarak Windows'ta çalışan ikili dosyalar üzerinde `cargo test` yeniden bağlama kilidine takılmamak için servis ikililerinin geçici kopyadan çalıştırılması gerekir.
-
----
-
-## 3. Kantitatif A/B Sonuçları (`backup/sqlx-baseline` vs. `exp/parsql-clrinf-ab`)
-
-Tüm satır ölçümleri PowerShell `(Get-Content ...).Count` ile 29 takip edilen `.rs` dosyası üzerinde bire bir aynı metodolojiyle alınmıştır.
-
-| Katman / Dosya | `sqlx` Baz (LoC) | `parsql + clrinf-core` (LoC) | Fark (LoC) | Değişim |
-|---|---:|---:|---:|---:|
-| `services/vault-relay/src/main.rs` | 1.285 | 1.031 | **-254** | -19,8% |
-| `services/key-gate/src/main.rs` | 1.318 | 1.081 | **-237** | -18,0% |
-| `services/jwt-validator/src/main.rs` | 143 | 129 | **-14** | -9,8% |
-| **HTTP Mikroservisleri Ara Toplam** | **2.746** | **2.241** | **-505** | **-18,4%** |
-| `crates/shared-auth/src/lib.rs` | 684 | 836 | **+152** | +22,2% |
-| **Servisler + Auth Köprüsü Net** | **3.430** | **3.077** | **-353** | **-10,3%** |
-| `crates/shared-db/src/lib.rs` | 1.130 | 1.273 | **+143** | +12,7% |
-| `crates/mobile-store/src/lib.rs` | 1.379 | 1.630 | **+251** | +18,2% |
-| **Veri Erişimi (`sqlx` → `parsql`) Ara Toplam** | **2.509** | **2.903** | **+394** | **+15,7%** |
-| **Doğrudan Refaktör Edilen 6 Dosya Toplamı** | **5.939** | **5.980** | **+41** | **+0,7%** |
-| **Tüm Çalışma Alanı (29 `.rs` Dosyası)** | **15.181** | **15.222** | **+41** | **+0,27%** |
-
-### Bağımlılık ve Yapılandırma Deltası
-- `Cargo.lock` toplam paket sayısı: **`730` → `728`** (**`-2` paket**), `sqlx` bağımlılık ağacı tamamen kaldırıldı.
-- Yeni mimari sınır dosyası: `clrinf.rules.toml` (`vault-core-no-infra`, `services-no-direct-sql`, `[events.services]`).
-- `clrinf` CLI ikilisi sistem `PATH` içinde kurulu olmadığı için statik CLI kural taraması çalıştırılamadı; kütüphane (`clrinf-core 0.1.1`) doğrudan derleme ve çalışma zamanında doğrulandı.
+> **Çevrimdışı birim testi dağılımı (her iki dalda bire bir aynı 24 test):** `backend`: 5, `crypt-app-mobile`: 1, `mobile-store`: 3, `shared-auth`: 4, `vault-core`: 7, `vault-relay`: 3, `vault-wasm`: 1.  
+> **Axum 0.7 geçişinde çözülen kritik davranış farkı:** `live_vault_relay_e2e`, CSWSH testinde aynı istekte hem `Connection: close` hem `Connection: Upgrade` gönderdiğinden `WebSocketUpgrade` extractor olarak handler imzasına konulduğunda Axum Origin kontrolünden önce `400 Bad Request` döndürüyordu. Her iki dalda da `/ws` handler'ı `Request` alarak `Origin`/Cookie/Auth/DB/kapasite kontrollerini `WebSocketUpgrade::from_request_parts` öncesinde çalıştıracak şekilde düzenlenip `403 ORIGIN_FORBIDDEN` semantiği bire bir korundu. Ayrıca Axum 0.7 yönlendiricisinde `:device_id`, `:transfer_id`, `:vault_id`, `:blob_id` sözdizimi kullanıldı.
 
 ---
 
-## 4. Gerçekten `parsql` ve `clrinf` Bu Projeye Ne Kattı?
+## 3. Üç Yönlü Kantitatif A/B Sonuçları
 
-### Somut Katkılar (Değer Üreten Taraflar)
-1. **Canlı Doğrulanmış Tam Fonksiyonel Parite:** İki kütüphane de gerçek `scramdb/scramdb:latest` + `apache/iggy:latest` + SQLite üzerinde tüm auth, PoP, `DeviceTrustCert`, Matryoshka şifreleme/senkronizasyon, WebSocket CSWSH ve offline outbox akışlarını eksiksiz çalıştırdı (24 birim + 20 canlı E2E senaryosu).
-2. **HTTP Mikroservislerinde Temizlik ve Gözlemlenebilirlik (`clrinf-core`):**
-   - `vault-relay`, `key-gate` ve `jwt-validator` dosyalarından **505 satır (-%18,4)** tekrarlayan `error_json`/`err_json` ve `match` kalabalığı silindi; handler gövdeleri `ApiResult<HttpResponse>` + `?` ile okunaklı hale geldi.
-   - Tüm hata cevaplarına mevcut `{ "error", "code" }` wire kontratını bozmadan otomatik `correlation_id` ve `retryable` alanları (`ErrorEnvelope` + `RequestContext`) eklendi.
-   - Doğrulamalar önceliklendirilmiş, test edilebilir `RulePipeline` / `BusinessRule` birimlerine ayrıldı.
-3. **Veri Katmanında Derleme Zamanı Güvenliği ve Daha Hafif Bağımlılık Ağacı (`parsql 0.6.0`):**
-   - Pozisyonel `$1/$2` / `?1/?2` `.bind(...)` sırası kaymaları ve el ile yazılan `row.try_get(...)` eşlemeleri `:named_param` tokenizer'ı, `FromRow` ve `Filterable` (`VaultListFilter`, `LocalVaultFilter`) ile elimine edildi.
-   - ScramDB bağlantı kurulumu `ScramDbConfig::from_url` ile yerelleşti ve ağır `sqlx` ağacı çıkarılarak `Cargo.lock` **730 → 728** pakete indi.
+Ölçümler 29 takip edilen `.rs` dosyası üzerinde `git show <ref>:<file>` / `(Get-Content ...).Count` ve `Cargo.lock` `[[package]]` sayımı ile bire bir aynı yöntemle alınmıştır.
 
-### Açık Sürtünmeler ve Maliyetler (Neden Toplam LoC `+41` Oldu?)
-1. **`clrinf-adapters 0.1.1` Yalnızca `axum` 0.7 Destekliyor:** Bu proje `actix-web` kullandığı için `shared-auth` içinde `+152` satırlık `ApiError` köprüsü yazıldı. Kütüphane `actix` desteği sunsaydı servisler + auth net kazancı **-505 satır** olacaktı.
-2. **`parsql` Sorgu Struct Yükü ve `'static` Kısıtı (`+394` LoC):**
-   - Her farklı `WHERE` sorgusu / kısmi güncelleme için ayrı struct tanımlanması ve `SqlParams`/`UpdateParams`/`Filterable` türetmelerinin `'static` zorunluluğu nedeniyle `&'a str` yerine `String` + `.to_string()`/`.clone()` kullanılması DAO dosyalarını uzattı.
-   - `parsql-sqlite` senkron olduğu için async `MobileStore` katmanında `Arc<Mutex<Connection>>` + `tokio::task::spawn_blocking` köprüsü gerekti; `COUNT(*)` ve `retry_count + 1` / `MAX(...)` gibi ifadeler ham SQL dilimleriyle kaldı.
-   - `parsql::scramdb::prelude::*` içindeki `Result<T>` alias'ı `std::result::Result`'ı gölgeliyor (`use std::result::Result;` gerekti) ve `scramdb-pool` özelliği `Pool` üzerinde `CrudOps` trait'ini prelude ile dışa aktarmadığı için `deadpool-postgres` özelliğini de açmak gerekti.
-3. **Dağıtım Notu:** `parsql 0.6.0` ve `clrinf-core 0.1.1` yalnızca yerel Cargo registry'de bulunduğundan `docker/Dockerfile.services` üzerinden imaj üretilmeden önce crates.io yayını veya Docker build içine yerel registry/vendor bağlaması yapılmalıdır.
+| Katman / Dosya | `backup/sqlx-baseline` (`2ce11e7`, Actix) | `master` (`dce81ed`, Axum + `sqlx`) | `exp/parsql-clrinf-ab` (Axum + `parsql` + `clrinf`) | Adil Fark (`exp` − `master`) | Adil Değişim |
+|---|---:|---:|---:|---:|---:|
+| `services/vault-relay/src/main.rs` | 1.285 | 1.318 | 1.046 | **-272** | -20,6% |
+| `services/key-gate/src/main.rs` | 1.318 | 1.346 | 1.101 | **-245** | -18,2% |
+| `services/vault-relay/src/ws.rs` | 491 | 493 | 456 | **-37** | -7,5% |
+| `services/jwt-validator/src/main.rs` | 143 | 179 | 147 | **-32** | -17,9% |
+| **HTTP Mikroservisleri Ara Toplam (4 dosya)** | **3.237** | **3.336** | **2.750** | **-586** | **-17,6%** |
+| `crates/shared-auth/src/lib.rs` | 684 | 683 | 840 | **+157** | +23,0% |
+| **Servisler + Auth Köprüsü Net** | **3.921** | **4.019** | **3.590** | **-429** | **-10,7%** |
+| `crates/shared-db/src/lib.rs` | 1.130 | 1.130 | 1.273 | **+143** | +12,7% |
+| `crates/mobile-store/src/lib.rs` | 1.379 | 1.379 | 1.630 | **+251** | +18,2% |
+| **Veri Erişimi (`sqlx` → `parsql`) Ara Toplam** | **2.509** | **2.509** | **2.903** | **+394** | **+15,7%** |
+| **Doğrudan Etkilenen 7 Dosya Toplamı** | **6.430** | **6.528** | **6.493** | **-35** | **-0,54%** |
+| **Tüm Çalışma Alanı (29 `.rs` Dosyası)** | **15.181** | **15.279** | **15.244** | **-35** | **-0,23%** |
+| **`Cargo.lock` Paket Sayısı** | **730** | **711** | **710** | **-1** | -0,14% |
 
 ---
 
-## 5. Kütüphaneler İçin Kısa İyileştirme Özeti
+## 4. Adil Karşılaştırma Bulguları: `parsql 0.6.0` + `clrinf 0.1.1` Projeye Gerçekten Ne Kattı?
 
-`parsql` + `clrinf` ikilisinin bu projede yalnızca mimari/tip güvenliği değil, toplam kod boyutunda da **-500 ile -900 satır** arası net küçülme sağlaması için 4 adım yeterlidir:
-1. `parsql-macros`: `SqlParams` / `UpdateParams` / `Filterable` üzerinde `<'a>` yaşam ömrü desteği.
-2. `parsql-scramdb`: `pool` açıldığında `Pool` `CrudOps` trait'ini prelude ile dışa aktarmak ve `Result` gölgelemesini (`ParsqlResult`) kaldırmak.
-3. `parsql-sqlite`: Opsiyonel `async` (`tokio`) sarmalayıcısı ve `count_by` / ifade güncelleme (`col = col + 1`) yardımcıları.
-4. `clrinf-adapters`: `axum` yanında `actix` adaptörü ekleyerek `shared-auth` içindeki 152 satırlık köprüyü ortadan kaldırmak.
+### Öne Çıkan Olumlu Sonuçlar
+1. **Axum Eşitliğinde Net LoC İbreleri Tersine Döndü (`+41` → `-35` satır):** Actix döneminde toplam çalışma alanı `+41` satır büyümüşken, her iki dal `axum 0.7` üzerine alınınca `exp/parsql-clrinf-ab` çalışma alanı genelinde **net `-35` LoC** (ve HTTP katmanında **`-586` LoC / -%17,6**) daha kompakt hale geldi.
+2. **Mikroservis Handler ve Güvenlik Akışlarında Yüksek Okunabilirlik:** `services/key-gate/src/main.rs`, `services/vault-relay/src/main.rs`, `services/vault-relay/src/ws.rs` ve `services/jwt-validator/src/main.rs` içindeki el yazısı `error_json`/`err_json` kalıpları kalktı; doğrulamalar öncelik sırasına sahip `RulePipeline` / `BusinessRule` birimlerine (`DeviceMetadataRule`, `DeviceCryptoConsistencyRule`, `PopFieldsRule`, `TransferFieldsRule`, `TransferTtlRule`, `VaultHeaderRule`, `ChunkMetadataRule`) ayrıldı.
+3. **`clrinf-adapters 0.1.1` Doğrudan Entegrasyonu:** `shared-auth` içinde `clrinf_adapters::propagate_context` ile tüm hata cevaplarına `RequestContext` başlık yayılımı (`x-correlation-id`, `x-tenant-id`, `x-actor-id`, `x-request-id`), `jwt-validator` içinde 204/401 yanıtlarında context header propagation ve `From<clrinf_adapters::AppError> for ApiError` dönüşümü eklendi.
+4. **Veri Katmanında Tip Güvenliği ve Daha Hafif Bağımlılık Ağacı (`parsql 0.6.0`):** Pozisyonel `$1/$2` / `?1/?2` bağlama hataları `:named_param`, `FromRow` ve `Filterable` türetmeleriyle ortadan kaldırıldı; `Cargo.lock` paketi sayısı **710** ile en düşük seviyeye indi (`sqlx` tamamen çıkarıldı).
+
+### Açık Sürtünmeler ve Kütüphane Eksikleri (Doğrudan Gözlenenler)
+1. **`clrinf-adapters 0.1.1` Kapsam Boşlukları Nedeniyle `shared-auth` Köprüsü (`+157` LoC) Hâlâ Gerekli:**
+   - `clrinf_adapters::AppError` içinde **`PayloadTooLarge` (HTTP `413`)** ve **`TooManyRequests` (HTTP `429`)** varyantları bulunmuyor (`vault-relay` boyut/kota sınırları ve `key-gate` Argon2/cihaz hız sınırları için zorunlu).
+   - `clrinf_adapters::AppError` yanıt gövdesi `"message"` anahtarını kullanırken bu projenin frontend ve test kontratı `"error"` (`+ code + correlation_id + retryable`) bekliyor.
+   - `clrinf_adapters::context_middleware` katmanı `x-tenant-id` header'ı taşımayan istekleri `400 Bad Request` (`CONTEXT_INVALID`) ile reddettiği için `/login`, `/health` veya tarayıcı tabanlı dış isteklere doğrudan katman olarak bağlanamadı.
+2. **`parsql 0.6.0` Sorgu Struct Yükü (`+394` LoC):**
+   - `SqlParams`, `UpdateParams` ve `Filterable` türetmelerinin `'static` zorunluluğu nedeniyle ödünç alınan `&'a str` yerine `String` + `.to_string()`/`.clone()` ve her varyant sorgu için ayrı struct yazımı `crates/shared-db` (`+143`) ve `crates/mobile-store` (`+251`) satır sayılarını artırdı.
+   - `parsql-sqlite` senkron olduğundan async `MobileStore` içinde `Arc<Mutex<Connection>>` + `spawn_blocking` sarmalayıcısı korundu; `COUNT(*)` ve `retry_count + 1` gibi ifadeler ham SQL ile bırakıldı.
+3. **Dağıtım Notu:** `parsql = "0.6.0"`, `clrinf-core = "0.1.1"` ve `clrinf-adapters = "0.1.1"` şu anda yerel Cargo registry (`registry = "local"`) üzerinde yer aldığından, `docker/Dockerfile.services` üzerinden üretim imajı alınmadan önce crates.io yayını veya vendor/local registry bağlaması gerekir.
+
+---
+
+## 5. Kütüphaneler İçin En Yüksek Kaldıraçlı İyileştirme Önerileri
+
+1. **`clrinf-adapters`**: `AppError` enum'una `PayloadTooLarge` (413) ve `TooManyRequests` (429) eklenmesi, opsiyonel serileştirme profili ve `x-tenant-id` içermeyen public route'lar için esnek `context_middleware` modu eklenirse `crates/shared-auth` içindeki **+157 satırlık köprünün büyük bölümü silinebilir** ve net kazanç doğrudan **-430 ila -550 satır** bandına iner.
+2. **`parsql-macros` / `parsql-sqlite`**: `<'a>` yaşam ömrü desteği ve opsiyonel `async` + `count_by` yardımcıları eklenirse veri katmanındaki **+394 satırlık struct/clone yükü** büyük oranda eritilerek workspace genelinde **~ -800 LoC** düzeyinde net sadeleşme sağlanabilir.

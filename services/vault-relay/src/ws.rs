@@ -3,10 +3,10 @@ use std::env;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use actix_web::{Error, HttpRequest, HttpResponse, get, http::header, web};
-use actix_ws::Message as WsMessage;
-use futures_util::StreamExt;
-use shared_auth::{AuthenticatedUser, extract_token_from_headers};
+use axum::extract::{FromRequestParts, Request, State, ws::{Message as WsMessage, WebSocket, WebSocketUpgrade}};
+use axum::http::{HeaderMap, header};
+use axum::response::{IntoResponse, Response};
+use shared_auth::{ApiError, ApiResult, AuthenticatedUser, extract_token_from_headers};
 use shared_db::DbStore;
 use tokio::sync::{Mutex, mpsc};
 use tokio::time::Instant;
@@ -216,10 +216,10 @@ fn remaining_token_ttl(exp_unix: i64) -> Duration {
 }
 
 fn single_utf8_header(
-    headers: &actix_web::http::header::HeaderMap,
+    headers: &HeaderMap,
     name: header::HeaderName,
 ) -> Result<Option<&str>, ()> {
-    let mut vals = headers.get_all(name);
+    let mut vals = headers.get_all(name).iter();
     let Some(first) = vals.next() else {
         return Ok(None);
     };
@@ -242,191 +242,156 @@ async fn is_ws_session_valid(
     matches!(db.is_device_trusted(user_id, device_id).await, Ok(true))
 }
 
-#[get("/ws")]
 pub async fn websocket(
-    req: HttpRequest,
-    body: web::Payload,
     user: AuthenticatedUser,
-    manager: web::Data<DeviceWsManager>,
-    origins: web::Data<OriginAllowlist>,
-    db: web::Data<DbStore>,
-) -> Result<HttpResponse, Error> {
-    let Ok(origin_header) = single_utf8_header(req.headers(), header::ORIGIN) else {
-        return Ok(HttpResponse::Forbidden().json(serde_json::json!({
-            "error": "Invalid Origin header",
-            "code": "ORIGIN_FORBIDDEN"
-        })));
-    };
-    let Ok(auth_header) = single_utf8_header(req.headers(), header::AUTHORIZATION) else {
-        return Ok(HttpResponse::Forbidden().json(serde_json::json!({
-            "error": "Invalid Authorization header",
-            "code": "ORIGIN_FORBIDDEN"
-        })));
-    };
-    let mut has_invalid_cookie = false;
+    State(manager): State<DeviceWsManager>,
+    State(origins): State<OriginAllowlist>,
+    State(db): State<DbStore>,
+    req: Request,
+) -> ApiResult<Response> {
+    let (mut parts, _body) = req.into_parts();
+    let headers = &parts.headers;
+    let origin_header = single_utf8_header(headers, header::ORIGIN)
+        .map_err(|()| ApiError::forbidden("ORIGIN_FORBIDDEN", "Invalid Origin header"))?;
+    let auth_header = single_utf8_header(headers, header::AUTHORIZATION)
+        .map_err(|()| ApiError::forbidden("ORIGIN_FORBIDDEN", "Invalid Authorization header"))?;
     let mut first_cookie: Option<&str> = None;
-    for val in req.headers().get_all(header::COOKIE) {
-        match val.to_str() {
-            Ok(s) if !s.trim().is_empty() && first_cookie.is_none() => first_cookie = Some(s),
-            Ok(_) => {}
-            Err(_) => {
-                has_invalid_cookie = true;
-                break;
-            }
+    for val in headers.get_all(header::COOKIE) {
+        let s = val
+            .to_str()
+            .map_err(|_| ApiError::forbidden("ORIGIN_FORBIDDEN", "Invalid Cookie header"))?;
+        if !s.trim().is_empty() && first_cookie.is_none() {
+            first_cookie = Some(s);
         }
-    }
-    if has_invalid_cookie {
-        return Ok(HttpResponse::Forbidden().json(serde_json::json!({
-            "error": "Invalid Cookie header",
-            "code": "ORIGIN_FORBIDDEN"
-        })));
     }
 
     if !origins.is_allowed_request(origin_header, auth_header, first_cookie) {
         warn!(user_id = %user.user_id, "Rejected WebSocket upgrade due to Origin/CSWSH policy");
-        return Ok(HttpResponse::Forbidden().json(serde_json::json!({
-            "error": "Disallowed origin",
-            "code": "ORIGIN_FORBIDDEN"
-        })));
+        return Err(ApiError::forbidden("ORIGIN_FORBIDDEN", "Disallowed origin"));
     }
 
-    let Some(device_id) = user.device_id.clone() else {
-        return Ok(HttpResponse::Forbidden().json(serde_json::json!({
-            "error": "Device-bound JWT required for vault WebSocket stream",
-            "code": "DEVICE_TOKEN_REQUIRED"
-        })));
-    };
+    let device_id = user.device_id.clone().ok_or_else(|| {
+        ApiError::forbidden(
+            "DEVICE_TOKEN_REQUIRED",
+            "Device-bound JWT required for vault WebSocket stream",
+        )
+    })?;
 
     let now = chrono::Utc::now().timestamp();
-    match db.is_jti_revoked(&user.session_id, now).await {
-        Ok(true) => {
-            return Ok(HttpResponse::Unauthorized().json(serde_json::json!({
-                "error": "Session token revoked",
-                "code": "TOKEN_REVOKED"
-            })));
-        }
-        Err(err) => {
-            error!("ScramDB revocation check failed on WS upgrade: {err}");
-            return Ok(HttpResponse::ServiceUnavailable().json(serde_json::json!({
-                "error": "Database unavailable",
-                "code": "DB_UNAVAILABLE"
-            })));
-        }
-        Ok(false) => {}
+    if db.is_jti_revoked(&user.session_id, now).await.map_err(|err| {
+        error!("ScramDB revocation check failed on WS upgrade: {err}");
+        ApiError::service_unavailable("DB_UNAVAILABLE", "Database unavailable")
+    })? {
+        return Err(ApiError::unauthorized("TOKEN_REVOKED", "Session token revoked"));
     }
 
-    match db.is_device_trusted(&user.user_id, &device_id).await {
-        Ok(true) => {}
-        Ok(false) => {
-            return Ok(HttpResponse::Unauthorized().json(serde_json::json!({
-                "error": "Device is untrusted or revoked",
-                "code": "DEVICE_UNTRUSTED"
-            })));
-        }
-        Err(err) => {
-            error!("ScramDB device check failed on WS upgrade: {err}");
-            return Ok(HttpResponse::ServiceUnavailable().json(serde_json::json!({
-                "error": "Database unavailable",
-                "code": "DB_UNAVAILABLE"
-            })));
-        }
+    if !db.is_device_trusted(&user.user_id, &device_id).await.map_err(|err| {
+        error!("ScramDB device check failed on WS upgrade: {err}");
+        ApiError::service_unavailable("DB_UNAVAILABLE", "Database unavailable")
+    })? {
+        return Err(ApiError::unauthorized("DEVICE_UNTRUSTED", "Device is untrusted or revoked"));
     }
 
-    let (conn_id, mut rx) = match manager.register(&user.user_id, &device_id).await {
-        Ok(pair) => pair,
-        Err(RegisterError::CapacityExceeded) => {
-            return Ok(HttpResponse::TooManyRequests().json(serde_json::json!({
-                "error": "Too many active WebSocket connections for device",
-                "code": "WS_CAPACITY_EXCEEDED"
-            })));
-        }
-    };
+    let (conn_id, rx) = manager.register(&user.user_id, &device_id).await.map_err(|_| {
+        ApiError::too_many_requests(
+            "WS_CAPACITY_EXCEEDED",
+            "Too many active WebSocket connections for device",
+        )
+    })?;
 
-    let (response, mut session, msg_stream) = match actix_ws::handle(&req, body) {
-        Ok(parts) => parts,
+    let ws = match WebSocketUpgrade::from_request_parts(&mut parts, &()).await {
+        Ok(ws) => ws,
         Err(err) => {
             manager.remove(&user.user_id, &device_id, conn_id).await;
-            return Err(err);
+            return Ok(err.into_response());
         }
     };
-    let mut msg_stream = msg_stream.max_frame_size(MAX_WS_FRAME_BYTES);
 
-    let manager_clone = manager.get_ref().clone();
-    let db_task = db.get_ref().clone();
     let user_id = user.user_id;
     let session_id = user.session_id;
     let token_ttl = remaining_token_ttl(user.claims.exp);
 
     info!(conn_id = %conn_id, user_id = %user_id, device_id = %device_id, "Device WebSocket connected");
 
-    actix_web::rt::spawn(async move {
-        let mut ping_timer = tokio::time::interval(PING_INTERVAL);
-        let mut last_pong = Instant::now();
-        let token_expiry = tokio::time::sleep(token_ttl);
-        tokio::pin!(token_expiry);
+    Ok(ws.max_frame_size(MAX_WS_FRAME_BYTES).on_upgrade(move |socket| {
+        handle_socket(socket, manager, db, user_id, device_id, session_id, conn_id, rx, token_ttl)
+    }))
+}
 
-        loop {
-            tokio::select! {
-                _ = &mut token_expiry => {
-                    debug!(conn_id = %conn_id, user_id = %user_id, "Closing WebSocket on JWT expiration");
+#[allow(clippy::too_many_arguments)]
+async fn handle_socket(
+    mut socket: WebSocket,
+    manager: DeviceWsManager,
+    db: DbStore,
+    user_id: String,
+    device_id: String,
+    session_id: String,
+    conn_id: Uuid,
+    mut rx: mpsc::Receiver<String>,
+    token_ttl: Duration,
+) {
+    let mut ping_timer = tokio::time::interval(PING_INTERVAL);
+    let mut last_pong = Instant::now();
+    let token_expiry = tokio::time::sleep(token_ttl);
+    tokio::pin!(token_expiry);
+
+    loop {
+        tokio::select! {
+            _ = &mut token_expiry => {
+                debug!(conn_id = %conn_id, user_id = %user_id, "Closing WebSocket on JWT expiration");
+                break;
+            }
+            incoming = socket.recv() => {
+                match incoming {
+                    Some(Ok(WsMessage::Ping(bytes))) => {
+                        last_pong = Instant::now();
+                        if !matches!(tokio::time::timeout(SEND_TIMEOUT, socket.send(WsMessage::Pong(bytes))).await, Ok(Ok(()))) {
+                            break;
+                        }
+                    }
+                    Some(Ok(WsMessage::Pong(_))) => {
+                        last_pong = Instant::now();
+                    }
+                    Some(Ok(WsMessage::Text(_)))
+                    | Some(Ok(WsMessage::Binary(_)))
+                    | Some(Ok(WsMessage::Close(_)))
+                    | Some(Err(_))
+                    | None => break,
+                }
+            }
+            outbound = rx.recv() => {
+                match outbound {
+                    Some(msg) => {
+                        if !is_ws_session_valid(&db, &user_id, &device_id, &session_id).await {
+                            warn!(conn_id = %conn_id, user_id = %user_id, device_id = %device_id, "Closing WS on post-upgrade revocation");
+                            break;
+                        }
+                        if !matches!(tokio::time::timeout(SEND_TIMEOUT, socket.send(WsMessage::Text(msg))).await, Ok(Ok(()))) {
+                            break;
+                        }
+                    }
+                    None => break,
+                }
+            }
+            _ = ping_timer.tick() => {
+                if !is_ws_session_valid(&db, &user_id, &device_id, &session_id).await {
+                    warn!(conn_id = %conn_id, user_id = %user_id, device_id = %device_id, "Evicting revoked device/session WebSocket");
                     break;
                 }
-                incoming = msg_stream.next() => {
-                    match incoming {
-                        Some(Ok(WsMessage::Ping(bytes))) => {
-                            last_pong = Instant::now();
-                            if !matches!(tokio::time::timeout(SEND_TIMEOUT, session.pong(&bytes)).await, Ok(Ok(()))) {
-                                break;
-                            }
-                        }
-                        Some(Ok(WsMessage::Pong(_))) => {
-                            last_pong = Instant::now();
-                        }
-                        Some(Ok(WsMessage::Text(_)))
-                        | Some(Ok(WsMessage::Binary(_)))
-                        | Some(Ok(WsMessage::Continuation(_)))
-                        | Some(Ok(WsMessage::Close(_)))
-                        | Some(Err(_))
-                        | None => break,
-                        _ => {}
-                    }
+                if last_pong.elapsed() > PONG_TIMEOUT {
+                    warn!(conn_id = %conn_id, user_id = %user_id, "Closing unresponsive WebSocket");
+                    break;
                 }
-                outbound = rx.recv() => {
-                    match outbound {
-                        Some(msg) => {
-                            if !is_ws_session_valid(&db_task, &user_id, &device_id, &session_id).await {
-                                warn!(conn_id = %conn_id, user_id = %user_id, device_id = %device_id, "Closing WS on post-upgrade revocation");
-                                break;
-                            }
-                            if !matches!(tokio::time::timeout(SEND_TIMEOUT, session.text(msg)).await, Ok(Ok(()))) {
-                                break;
-                            }
-                        }
-                        None => break,
-                    }
-                }
-                _ = ping_timer.tick() => {
-                    if !is_ws_session_valid(&db_task, &user_id, &device_id, &session_id).await {
-                        warn!(conn_id = %conn_id, user_id = %user_id, device_id = %device_id, "Evicting revoked device/session WebSocket");
-                        break;
-                    }
-                    if last_pong.elapsed() > PONG_TIMEOUT {
-                        warn!(conn_id = %conn_id, user_id = %user_id, "Closing unresponsive WebSocket");
-                        break;
-                    }
-                    if !matches!(tokio::time::timeout(SEND_TIMEOUT, session.ping(b"")).await, Ok(Ok(()))) {
-                        break;
-                    }
+                if !matches!(tokio::time::timeout(SEND_TIMEOUT, socket.send(WsMessage::Ping(Vec::new()))).await, Ok(Ok(()))) {
+                    break;
                 }
             }
         }
+    }
 
-        let _ = session.close(None).await;
-        manager_clone.remove(&user_id, &device_id, conn_id).await;
-        debug!(conn_id = %conn_id, user_id = %user_id, device_id = %device_id, "Device WebSocket disconnected");
-    });
-
-    Ok(response)
+    let _ = socket.send(WsMessage::Close(None)).await;
+    manager.remove(&user_id, &device_id, conn_id).await;
+    debug!(conn_id = %conn_id, user_id = %user_id, device_id = %device_id, "Device WebSocket disconnected");
 }
 
 #[cfg(test)]

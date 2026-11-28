@@ -36,9 +36,12 @@ pub enum AuthError {
     Unauthorized,
 }
 
-#[cfg(feature = "actix")]
+#[cfg(feature = "axum")]
 pub mod api_error {
-    use actix_web::{HttpResponse, ResponseError, http::StatusCode};
+    use axum::Json;
+    use axum::http::StatusCode;
+    use axum::response::{IntoResponse, Response};
+    use clrinf_adapters::{AppError as ClrinfAppError, propagate_context};
     use clrinf_core::{BusinessRuleViolation, ErrorEnvelope, RequestContext};
     use serde::Serialize;
 
@@ -55,6 +58,7 @@ pub mod api_error {
     #[derive(Debug)]
     pub struct ApiError {
         status: StatusCode,
+        ctx: RequestContext,
         envelope: Box<ErrorEnvelope>,
     }
 
@@ -66,18 +70,20 @@ pub mod api_error {
 
     impl std::error::Error for ApiError {}
 
-    impl ResponseError for ApiError {
-        fn status_code(&self) -> StatusCode {
-            self.status
-        }
-
-        fn error_response(&self) -> HttpResponse {
-            HttpResponse::build(self.status).json(WireError {
-                error: &self.envelope.message,
-                code: &self.envelope.error_code,
-                correlation_id: &self.envelope.correlation_id,
-                retryable: self.envelope.retryable,
-            })
+    impl IntoResponse for ApiError {
+        fn into_response(self) -> Response {
+            let mut resp = (
+                self.status,
+                Json(WireError {
+                    error: &self.envelope.message,
+                    code: &self.envelope.error_code,
+                    correlation_id: &self.envelope.correlation_id,
+                    retryable: self.envelope.retryable,
+                }),
+            )
+                .into_response();
+            let _ = propagate_context(resp.headers_mut(), &self.ctx);
+            resp
         }
     }
 
@@ -116,6 +122,7 @@ pub mod api_error {
                 });
             Self {
                 status,
+                ctx: ctx.clone(),
                 envelope: Box::new(envelope),
             }
         }
@@ -183,9 +190,23 @@ pub mod api_error {
             Self::from_violation(value, StatusCode::BAD_REQUEST)
         }
     }
+
+    impl From<ClrinfAppError> for ApiError {
+        fn from(err: ClrinfAppError) -> Self {
+            match err {
+                ClrinfAppError::Unauthorized(m) => Self::unauthorized("UNAUTHORIZED", m),
+                ClrinfAppError::Forbidden(m) => Self::forbidden("FORBIDDEN", m),
+                ClrinfAppError::BadRequest(m) => Self::bad_request("BAD_REQUEST", m),
+                ClrinfAppError::NotFound(m) => Self::not_found("NOT_FOUND", m),
+                ClrinfAppError::Conflict(m) => Self::conflict("CONFLICT", m),
+                ClrinfAppError::Unavailable(m) => Self::service_unavailable("UNAVAILABLE", m),
+                ClrinfAppError::Internal(m) => Self::internal("INTERNAL_ERROR", m),
+            }
+        }
+    }
 }
 
-#[cfg(feature = "actix")]
+#[cfg(feature = "axum")]
 pub use api_error::{ApiError, ApiResult, ctx_for_user};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -622,62 +643,45 @@ pub struct AuthenticatedUser {
     pub claims: Claims,
 }
 
-#[cfg(feature = "actix")]
-impl actix_web::FromRequest for AuthenticatedUser {
-    type Error = actix_web::Error;
-    type Future = std::future::Ready<Result<Self, Self::Error>>;
+#[cfg(feature = "axum")]
+#[async_trait::async_trait]
+impl<S> axum::extract::FromRequestParts<S> for AuthenticatedUser
+where
+    S: Send + Sync,
+    JwtVerifier: axum::extract::FromRef<S>,
+{
+    type Rejection = ApiError;
 
-    fn from_request(
-        req: &actix_web::HttpRequest,
-        _payload: &mut actix_web::dev::Payload,
-    ) -> Self::Future {
-        use actix_web::http::header;
-        use actix_web::{HttpResponse, error::InternalError, web};
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        state: &S,
+    ) -> Result<Self, Self::Rejection> {
+        use axum::extract::FromRef;
+        use axum::http::header;
 
-        let Some(verifier) = req.app_data::<web::Data<JwtVerifier>>() else {
-            return std::future::ready(Err(InternalError::from_response(
-                "Missing JwtVerifier",
-                HttpResponse::InternalServerError().finish(),
-            )
-            .into()));
-        };
-
-        let auth_header = req
-            .headers()
+        let verifier = JwtVerifier::from_ref(state);
+        let auth_header = parts
+            .headers
             .get(header::AUTHORIZATION)
             .and_then(|v| v.to_str().ok());
-        let cookie_header = req
-            .headers()
+        let cookie_header = parts
+            .headers
             .get(header::COOKIE)
             .and_then(|v| v.to_str().ok());
 
-        let Some(token) = extract_token_from_headers(auth_header, cookie_header) else {
-            return std::future::ready(Err(InternalError::from_response(
-                "Unauthorized",
-                HttpResponse::Unauthorized().json(shared_protocol::ErrorResponse {
-                    error: "Authentication required".to_string(),
-                    code: "UNAUTHORIZED",
-                }),
-            )
-            .into()));
-        };
+        let token = extract_token_from_headers(auth_header, cookie_header)
+            .ok_or_else(|| ApiError::unauthorized("UNAUTHORIZED", "Authentication required"))?;
 
-        match verifier.verify(&token) {
-            Ok(claims) => std::future::ready(Ok(Self {
-                user_id: claims.sub.clone(),
-                session_id: claims.jti.clone(),
-                device_id: claims.device_id.clone(),
-                claims,
-            })),
-            Err(_) => std::future::ready(Err(InternalError::from_response(
-                "Invalid token",
-                HttpResponse::Unauthorized().json(shared_protocol::ErrorResponse {
-                    error: "Invalid or expired token".to_string(),
-                    code: "INVALID_TOKEN",
-                }),
-            )
-            .into())),
-        }
+        let claims = verifier
+            .verify(&token)
+            .map_err(|_| ApiError::unauthorized("INVALID_TOKEN", "Invalid or expired token"))?;
+
+        Ok(Self {
+            user_id: claims.sub.clone(),
+            session_id: claims.jti.clone(),
+            device_id: claims.device_id.clone(),
+            claims,
+        })
     }
 }
 

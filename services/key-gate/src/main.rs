@@ -6,8 +6,11 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use actix_web::cookie::{Cookie, SameSite, time::Duration as CookieDuration};
-use actix_web::{App, HttpResponse, HttpServer, get, http::StatusCode, post, web};
+use axum::extract::{DefaultBodyLimit, FromRef, Path as AxumPath, State};
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
 use argon2::Argon2;
 use argon2::password_hash::phc::PasswordHash;
 use argon2::password_hash::{PasswordHasher, PasswordVerifier};
@@ -44,6 +47,7 @@ struct AuthUsersFile {
 #[derive(Clone)]
 struct AppState {
     issuer: JwtIssuer,
+    verifier: JwtVerifier,
     users: Arc<HashMap<String, String>>,
     dummy_hash: Arc<String>,
     key_meta: PublicKeyMetadata,
@@ -51,6 +55,12 @@ struct AppState {
     argon2_permits: Arc<Semaphore>,
     revocations: Option<RevocationStore>,
     db: Option<DbStore>,
+}
+
+impl FromRef<AppState> for JwtVerifier {
+    fn from_ref(state: &AppState) -> Self {
+        state.verifier.clone()
+    }
 }
 
 #[derive(Deserialize)]
@@ -253,19 +263,30 @@ async fn ensure_active_session(user: &AuthenticatedUser, state: &AppState) -> Ap
     Ok(())
 }
 
-fn build_session_cookie(token: &str, cookie_secure: bool, ttl_secs: i64) -> Cookie<'_> {
-    Cookie::build(SESSION_COOKIE_NAME, token)
-        .path("/")
-        .http_only(true)
-        .same_site(SameSite::Strict)
-        .secure(cookie_secure)
-        .max_age(CookieDuration::seconds(ttl_secs))
-        .finish()
+fn build_session_cookie_header(token: &str, cookie_secure: bool, ttl_secs: i64) -> HeaderValue {
+    let mut cookie = format!(
+        "{SESSION_COOKIE_NAME}={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={ttl_secs}"
+    );
+    if cookie_secure {
+        cookie.push_str("; Secure");
+    }
+    HeaderValue::from_str(&cookie).expect("valid Set-Cookie header")
 }
 
-#[post("/login")]
-async fn login(req: web::Json<LoginRequest>, state: web::Data<AppState>) -> ApiResult<HttpResponse> {
-    let mut payload = req.into_inner();
+fn with_no_store_headers(mut resp: Response, set_cookie: Option<HeaderValue>) -> Response {
+    let headers = resp.headers_mut();
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
+    if let Some(cookie) = set_cookie {
+        headers.insert(header::SET_COOKIE, cookie);
+    }
+    resp
+}
+
+async fn login(
+    State(state): State<AppState>,
+    Json(mut payload): Json<LoginRequest>,
+) -> ApiResult<Response> {
     let username = payload.username.trim().to_string();
     let password = Zeroizing::new(std::mem::take(&mut payload.password));
 
@@ -323,7 +344,8 @@ async fn login(req: web::Json<LoginRequest>, state: web::Data<AppState>) -> ApiR
         ApiError::internal("AUTH_ERROR", "Authentication service error")
     })?;
 
-    let cookie = build_session_cookie(token.as_str(), state.cookie_secure, state.issuer.ttl_secs());
+    let cookie =
+        build_session_cookie_header(token.as_str(), state.cookie_secure, state.issuer.ttl_secs());
     let access_token = (payload.include_token == Some(true)).then(|| token.to_string());
 
     info!(
@@ -332,22 +354,21 @@ async fn login(req: web::Json<LoginRequest>, state: web::Data<AppState>) -> ApiR
         "User authenticated (password session)"
     );
 
-    Ok(HttpResponse::Ok()
-        .insert_header(("Cache-Control", "no-store"))
-        .insert_header(("Pragma", "no-cache"))
-        .cookie(cookie)
-        .json(LoginResponse {
+    Ok(with_no_store_headers(
+        Json(LoginResponse {
             username,
             expires_at: claims.exp,
             active_key_id: state.key_meta.active_key_id.clone(),
             suite: state.key_meta.suite.clone(),
             device_id: None,
             access_token,
-        }))
+        })
+        .into_response(),
+        Some(cookie),
+    ))
 }
 
-#[post("/logout")]
-async fn logout(user: AuthenticatedUser, state: web::Data<AppState>) -> ApiResult<HttpResponse> {
+async fn logout(user: AuthenticatedUser, State(state): State<AppState>) -> ApiResult<Response> {
     ensure_active_session(&user, &state).await?;
 
     if let Some(db) = &state.db {
@@ -368,39 +389,37 @@ async fn logout(user: AuthenticatedUser, state: web::Data<AppState>) -> ApiResul
             })?;
     }
 
-    let cookie = build_session_cookie("", state.cookie_secure, 0);
+    let cookie = build_session_cookie_header("", state.cookie_secure, 0);
     info!(username = %user.user_id, session_id = %user.session_id, "User logged out");
 
-    Ok(HttpResponse::Ok()
-        .insert_header(("Cache-Control", "no-store"))
-        .insert_header(("Pragma", "no-cache"))
-        .cookie(cookie)
-        .json(serde_json::json!({ "status": "logged_out" })))
+    Ok(with_no_store_headers(
+        Json(serde_json::json!({ "status": "logged_out" })).into_response(),
+        Some(cookie),
+    ))
 }
 
-#[get("/me")]
-async fn me(user: AuthenticatedUser, state: web::Data<AppState>) -> ApiResult<HttpResponse> {
+async fn me(user: AuthenticatedUser, State(state): State<AppState>) -> ApiResult<Response> {
     ensure_active_session(&user, &state).await?;
 
-    Ok(HttpResponse::Ok()
-        .insert_header(("Cache-Control", "no-store"))
-        .insert_header(("Pragma", "no-cache"))
-        .json(serde_json::json!({
+    Ok(with_no_store_headers(
+        Json(serde_json::json!({
             "username": user.user_id,
             "session_id": user.session_id,
             "device_id": user.device_id,
             "active_key_id": state.key_meta.active_key_id,
             "available_key_ids": state.key_meta.available_key_ids,
             "suite": state.key_meta.suite,
-        })))
+        }))
+        .into_response(),
+        None,
+    ))
 }
 
-#[post("/devices/register")]
 async fn register_device(
     user: AuthenticatedUser,
-    req: web::Json<RegisterDeviceRequest>,
-    state: web::Data<AppState>,
-) -> ApiResult<HttpResponse> {
+    State(state): State<AppState>,
+    Json(req): Json<RegisterDeviceRequest>,
+) -> ApiResult<Response> {
     ensure_active_session(&user, &state).await?;
     let db = require_db(&state.db, "Device registry")?;
 
@@ -498,20 +517,26 @@ async fn register_device(
         status = %rec.status.as_str(),
         "Registered client device"
     );
-    Ok(HttpResponse::Created().json(serde_json::json!({
-        "device_id": rec.device_id,
-        "status": rec.status,
-        "sas_code": sas_code,
-        "qr_pairing_payload": {
-            "user_id": user.user_id,
-            "public_identity": req.public_identity,
-            "sas_code": rec.sas_code,
-        }
-    })))
+    Ok((
+        StatusCode::CREATED,
+        Json(serde_json::json!({
+            "device_id": rec.device_id,
+            "status": rec.status,
+            "sas_code": sas_code,
+            "qr_pairing_payload": {
+                "user_id": user.user_id,
+                "public_identity": req.public_identity,
+                "sas_code": rec.sas_code,
+            }
+        })),
+    )
+        .into_response())
 }
 
-#[get("/devices")]
-async fn list_devices(user: AuthenticatedUser, state: web::Data<AppState>) -> ApiResult<HttpResponse> {
+async fn list_devices(
+    user: AuthenticatedUser,
+    State(state): State<AppState>,
+) -> ApiResult<Response> {
     ensure_active_session(&user, &state).await?;
     let db = require_db(&state.db, "Device registry")?;
 
@@ -544,15 +569,14 @@ async fn list_devices(user: AuthenticatedUser, state: web::Data<AppState>) -> Ap
         });
     }
 
-    Ok(HttpResponse::Ok().json(serde_json::json!({ "devices": entries })))
+    Ok(Json(serde_json::json!({ "devices": entries })).into_response())
 }
 
-#[post("/devices/approve")]
 async fn approve_device(
     user: AuthenticatedUser,
-    req: web::Json<ApproveDeviceRequest>,
-    state: web::Data<AppState>,
-) -> ApiResult<HttpResponse> {
+    State(state): State<AppState>,
+    Json(req): Json<ApproveDeviceRequest>,
+) -> ApiResult<Response> {
     ensure_active_session(&user, &state).await?;
     let db = require_db(&state.db, "Device registry")?;
 
@@ -630,19 +654,19 @@ async fn approve_device(
         approved_device_id = %target_device_id,
         "Approved pending client device via DeviceTrustCert"
     );
-    Ok(HttpResponse::Ok().json(serde_json::json!({
+    Ok(Json(serde_json::json!({
         "device_id": target_device_id,
         "status": "trusted",
         "approved_at": now
-    })))
+    }))
+    .into_response())
 }
 
-#[post("/devices/{device_id}/revoke")]
 async fn revoke_device_endpoint(
     user: AuthenticatedUser,
-    path: web::Path<String>,
-    state: web::Data<AppState>,
-) -> ApiResult<HttpResponse> {
+    AxumPath(target_device_id): AxumPath<String>,
+    State(state): State<AppState>,
+) -> ApiResult<Response> {
     ensure_active_session(&user, &state).await?;
     let caller_device_id = user.device_id.as_deref().ok_or_else(|| {
         ApiError::forbidden(
@@ -660,7 +684,6 @@ async fn revoke_device_endpoint(
         return Err(ApiError::unauthorized("DEVICE_UNTRUSTED", "Caller device is not trusted"));
     }
 
-    let target_device_id = path.into_inner();
     let now = chrono::Utc::now().timestamp();
     let revoked = db
         .revoke_device(&user.user_id, &target_device_id, now)
@@ -675,18 +698,18 @@ async fn revoke_device_endpoint(
         revoked_device_id = %target_device_id,
         "Revoked client device"
     );
-    Ok(HttpResponse::Ok().json(serde_json::json!({
+    Ok(Json(serde_json::json!({
         "device_id": target_device_id,
         "status": "revoked",
         "revoked_at": now
-    })))
+    }))
+    .into_response())
 }
 
-#[post("/device-auth/challenge")]
 async fn device_auth_challenge(
-    req: web::Json<ChallengeRequest>,
-    state: web::Data<AppState>,
-) -> ApiResult<HttpResponse> {
+    State(state): State<AppState>,
+    Json(req): Json<ChallengeRequest>,
+) -> ApiResult<Response> {
     let db = require_db(&state.db, "Device authentication")?;
 
     let username = req.username.trim().to_string();
@@ -724,18 +747,18 @@ async fn device_auth_challenge(
         .await
         .map_err(|e| db_unavailable("ScramDB create_challenge failed", e))?;
 
-    Ok(HttpResponse::Ok().json(serde_json::json!({
+    Ok(Json(serde_json::json!({
         "challenge_id": challenge_id,
         "nonce_b64": nonce_b64,
         "expires_at": expires_at
-    })))
+    }))
+    .into_response())
 }
 
-#[post("/device-auth/verify")]
 async fn device_auth_verify(
-    req: web::Json<ChallengeVerifyRequest>,
-    state: web::Data<AppState>,
-) -> ApiResult<HttpResponse> {
+    State(state): State<AppState>,
+    Json(req): Json<ChallengeVerifyRequest>,
+) -> ApiResult<Response> {
     let db = require_db(&state.db, "Device authentication")?;
 
     let username = req.username.trim().to_string();
@@ -793,32 +816,32 @@ async fn device_auth_verify(
         ApiError::internal("AUTH_ERROR", "Authentication service error")
     })?;
 
-    let cookie = build_session_cookie(token.as_str(), state.cookie_secure, state.issuer.ttl_secs());
+    let cookie =
+        build_session_cookie_header(token.as_str(), state.cookie_secure, state.issuer.ttl_secs());
     info!(username = ?username, device_id = ?device_id, session_id = %claims.jti, "Device authenticated via Ed25519 PoP");
 
-    Ok(HttpResponse::Ok()
-        .insert_header(("Cache-Control", "no-store"))
-        .insert_header(("Pragma", "no-cache"))
-        .cookie(cookie)
-        .json(LoginResponse {
+    Ok(with_no_store_headers(
+        Json(LoginResponse {
             username,
             expires_at: claims.exp,
             active_key_id: state.key_meta.active_key_id.clone(),
             suite: state.key_meta.suite.clone(),
             device_id: Some(device_id),
             access_token: Some(token.to_string()),
-        }))
+        })
+        .into_response(),
+        Some(cookie),
+    ))
 }
 
-#[get("/health")]
-async fn health(state: web::Data<AppState>) -> ApiResult<HttpResponse> {
+async fn health(State(state): State<AppState>) -> ApiResult<Response> {
     if let Some(db) = &state.db {
         db.ping()
             .await
             .map_err(|e| db_unavailable("ScramDB health ping failed", e))?;
     }
 
-    Ok(HttpResponse::Ok().json(serde_json::json!({ "status": "ok" })))
+    Ok(Json(serde_json::json!({ "status": "ok" })).into_response())
 }
 
 fn load_users_file(path: &Path) -> Result<HashMap<String, String>, String> {
@@ -944,7 +967,7 @@ fn init_dev_secrets(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-#[actix_web::main]
+#[tokio::main]
 async fn main() -> std::io::Result<()> {
     let args: Vec<String> = env::args().collect();
     if args.len() == 3 && args[1] == "--init-dev-secrets" {
@@ -1039,8 +1062,9 @@ async fn main() -> std::io::Result<()> {
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "127.0.0.1:8082".to_string());
 
-    let state = web::Data::new(AppState {
+    let state = AppState {
         issuer,
+        verifier,
         users,
         dummy_hash,
         key_meta,
@@ -1048,8 +1072,7 @@ async fn main() -> std::io::Result<()> {
         argon2_permits: Arc::new(Semaphore::new(argon2_max)),
         revocations,
         db,
-    });
-    let verifier_data = web::Data::new(verifier);
+    };
 
     info!(
         bind = %bind_addr,
@@ -1059,23 +1082,20 @@ async fn main() -> std::io::Result<()> {
         "Starting key-gate"
     );
 
-    HttpServer::new(move || {
-        App::new()
-            .app_data(web::JsonConfig::default().limit(64 * 1024))
-            .app_data(state.clone())
-            .app_data(verifier_data.clone())
-            .service(login)
-            .service(logout)
-            .service(me)
-            .service(register_device)
-            .service(list_devices)
-            .service(approve_device)
-            .service(revoke_device_endpoint)
-            .service(device_auth_challenge)
-            .service(device_auth_verify)
-            .service(health)
-    })
-    .bind(&bind_addr)?
-    .run()
-    .await
+    let app = Router::new()
+        .route("/login", post(login))
+        .route("/logout", post(logout))
+        .route("/me", get(me))
+        .route("/devices/register", post(register_device))
+        .route("/devices", get(list_devices))
+        .route("/devices/approve", post(approve_device))
+        .route("/devices/:device_id/revoke", post(revoke_device_endpoint))
+        .route("/device-auth/challenge", post(device_auth_challenge))
+        .route("/device-auth/verify", post(device_auth_verify))
+        .route("/health", get(health))
+        .layer(DefaultBodyLimit::max(64 * 1024))
+        .with_state(state);
+
+    let listener = tokio::net::TcpListener::bind(&bind_addr).await?;
+    axum::serve(listener, app).await
 }

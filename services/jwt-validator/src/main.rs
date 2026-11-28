@@ -1,6 +1,11 @@
 use std::env;
 
-use actix_web::{App, HttpResponse, HttpServer, get, http::StatusCode, web};
+use axum::Router;
+use axum::extract::{FromRef, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use clrinf_adapters::propagate_context;
 use shared_auth::{ApiError, ApiResult, AuthenticatedUser, JwtVerifier, ctx_for_user};
 use shared_db::DbStore;
 use tracing::{error, info, warn};
@@ -8,17 +13,22 @@ use tracing::{error, info, warn};
 #[derive(Clone)]
 struct ValidatorState {
     db: Option<DbStore>,
+    verifier: JwtVerifier,
 }
 
-#[get("/verify")]
+impl FromRef<ValidatorState> for JwtVerifier {
+    fn from_ref(state: &ValidatorState) -> Self {
+        state.verifier.clone()
+    }
+}
+
 async fn verify(
-    req: actix_web::HttpRequest,
+    headers: HeaderMap,
     user: AuthenticatedUser,
-    state: web::Data<ValidatorState>,
-) -> ApiResult<HttpResponse> {
+    State(state): State<ValidatorState>,
+) -> ApiResult<Response> {
     let ctx = ctx_for_user(&user.user_id);
-    let original_uri = req
-        .headers()
+    let original_uri = headers
         .get("X-Original-URI")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
@@ -57,34 +67,46 @@ async fn verify(
         }
     }
 
-    let mut builder = HttpResponse::NoContent();
-    builder
-        .insert_header(("X-Auth-Sub", user.user_id))
-        .insert_header(("X-Auth-Session", user.session_id));
-    if let Some(device_id) = user.device_id {
-        builder.insert_header(("X-Auth-Device", device_id));
+    let mut resp_headers = HeaderMap::new();
+    let _ = propagate_context(&mut resp_headers, &ctx);
+    if let Ok(v) = HeaderValue::from_str(&user.user_id) {
+        resp_headers.insert("X-Auth-Sub", v);
     }
-    Ok(builder.finish())
+    if let Ok(v) = HeaderValue::from_str(&user.session_id) {
+        resp_headers.insert("X-Auth-Session", v);
+    }
+    if let Some(device_id) = user.device_id {
+        if let Ok(v) = HeaderValue::from_str(&device_id) {
+            resp_headers.insert("X-Auth-Device", v);
+        }
+    }
+    Ok((StatusCode::NO_CONTENT, resp_headers).into_response())
 }
 
-#[get("/health")]
-async fn health(state: web::Data<ValidatorState>) -> HttpResponse {
+async fn health(State(state): State<ValidatorState>) -> Response {
     if let Some(db) = &state.db {
         if let Err(err) = db.ping().await {
             error!("ScramDB health ping failed: {err}");
-            return HttpResponse::ServiceUnavailable().json(serde_json::json!({
-                "status": "degraded",
-                "db": "unavailable"
-            }));
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                axum::Json(serde_json::json!({
+                    "status": "degraded",
+                    "db": "unavailable"
+                })),
+            )
+                .into_response();
         }
     }
 
-    HttpResponse::Ok()
-        .content_type("application/json")
-        .body(r#"{"status":"ok"}"#)
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/json")],
+        r#"{"status":"ok"}"#,
+    )
+        .into_response()
 }
 
-#[actix_web::main]
+#[tokio::main]
 async fn main() -> std::io::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -97,13 +119,12 @@ async fn main() -> std::io::Result<()> {
         error!("Fail-closed JWT verifier config error: {e}");
         std::process::exit(1);
     });
-    let verifier_data = web::Data::new(verifier);
 
     let db = DbStore::from_env_optional().await.unwrap_or_else(|e| {
         error!("Fail-closed ScramDB connection error: {e}");
         std::process::exit(1);
     });
-    let state = web::Data::new(ValidatorState { db });
+    let state = ValidatorState { db, verifier };
 
     let bind_addr = env::var("JWT_VALIDATOR_BIND")
         .ok()
@@ -116,14 +137,11 @@ async fn main() -> std::io::Result<()> {
         "Starting jwt-validator"
     );
 
-    HttpServer::new(move || {
-        App::new()
-            .app_data(verifier_data.clone())
-            .app_data(state.clone())
-            .service(verify)
-            .service(health)
-    })
-    .bind(&bind_addr)?
-    .run()
-    .await
+    let app = Router::new()
+        .route("/verify", get(verify))
+        .route("/health", get(health))
+        .with_state(state);
+
+    let listener = tokio::net::TcpListener::bind(&bind_addr).await?;
+    axum::serve(listener, app).await
 }

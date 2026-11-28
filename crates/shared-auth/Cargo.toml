@@ -6,11 +6,13 @@ license.workspace = true
 
 [features]
 default = []
-actix = ["dep:actix-web"]
+axum = ["dep:axum", "dep:async-trait", "dep:clrinf-adapters"]
 
 [dependencies]
-actix-web = { workspace = true, optional = true }
+async-trait = { workspace = true, optional = true }
+axum = { workspace = true, optional = true }
 chrono.workspace = true
+clrinf-adapters = { workspace = true, optional = true }
 clrinf-core.workspace = true
 ed25519-dalek.workspace = true
 getrandom.workspace = true
