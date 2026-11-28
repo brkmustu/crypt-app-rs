@@ -1,6 +1,10 @@
 use std::env;
 
-use actix_web::{App, HttpResponse, HttpServer, get, web};
+use axum::extract::{FromRef, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use axum::{Json, Router};
 use shared_auth::{AuthenticatedUser, JwtVerifier};
 use shared_db::DbStore;
 use tracing::{error, info, warn};
@@ -8,26 +12,35 @@ use tracing::{error, info, warn};
 #[derive(Clone)]
 struct ValidatorState {
     db: Option<DbStore>,
+    verifier: JwtVerifier,
 }
 
-#[get("/verify")]
+impl FromRef<ValidatorState> for JwtVerifier {
+    fn from_ref(state: &ValidatorState) -> Self {
+        state.verifier.clone()
+    }
+}
+
 async fn verify(
-    req: actix_web::HttpRequest,
+    headers: HeaderMap,
     user: AuthenticatedUser,
-    state: web::Data<ValidatorState>,
-) -> HttpResponse {
-    let original_uri = req
-        .headers()
+    State(state): State<ValidatorState>,
+) -> Response {
+    let original_uri = headers
         .get("X-Original-URI")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
     if (original_uri.starts_with("/api/vault/") || original_uri.starts_with("/ws/vault/"))
         && user.device_id.is_none()
     {
-        return HttpResponse::Forbidden().json(serde_json::json!({
-            "error": "Device-bound PoP token required for vault endpoints",
-            "code": "DEVICE_TOKEN_REQUIRED"
-        }));
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "error": "Device-bound PoP token required for vault endpoints",
+                "code": "DEVICE_TOKEN_REQUIRED"
+            })),
+        )
+            .into_response();
     }
 
     if let Some(db) = &state.db {
@@ -35,17 +48,25 @@ async fn verify(
         match db.is_jti_revoked(&user.session_id, now).await {
             Ok(true) => {
                 warn!(session_id = %user.session_id, "Rejected revoked JWT in jwt-validator");
-                return HttpResponse::Unauthorized().json(serde_json::json!({
-                    "error": "Token has been revoked",
-                    "code": "TOKEN_REVOKED"
-                }));
+                return (
+                    StatusCode::UNAUTHORIZED,
+                    Json(serde_json::json!({
+                        "error": "Token has been revoked",
+                        "code": "TOKEN_REVOKED"
+                    })),
+                )
+                    .into_response();
             }
             Err(err) => {
                 error!("ScramDB revocation lookup failed: {err}");
-                return HttpResponse::Unauthorized().json(serde_json::json!({
-                    "error": "Session verification unavailable",
-                    "code": "UNAUTHORIZED"
-                }));
+                return (
+                    StatusCode::UNAUTHORIZED,
+                    Json(serde_json::json!({
+                        "error": "Session verification unavailable",
+                        "code": "UNAUTHORIZED"
+                    })),
+                )
+                    .into_response();
             }
             Ok(false) => {}
         }
@@ -55,50 +76,69 @@ async fn verify(
                 Ok(true) => {}
                 Ok(false) => {
                     warn!(user_id = %user.user_id, device_id = %device_id, "Rejected untrusted or revoked device token");
-                    return HttpResponse::Unauthorized().json(serde_json::json!({
-                        "error": "Device is no longer trusted",
-                        "code": "DEVICE_UNTRUSTED"
-                    }));
+                    return (
+                        StatusCode::UNAUTHORIZED,
+                        Json(serde_json::json!({
+                            "error": "Device is no longer trusted",
+                            "code": "DEVICE_UNTRUSTED"
+                        })),
+                    )
+                        .into_response();
                 }
                 Err(err) => {
                     error!("ScramDB device lookup failed: {err}");
-                    return HttpResponse::Unauthorized().json(serde_json::json!({
-                        "error": "Device verification unavailable",
-                        "code": "UNAUTHORIZED"
-                    }));
+                    return (
+                        StatusCode::UNAUTHORIZED,
+                        Json(serde_json::json!({
+                            "error": "Device verification unavailable",
+                            "code": "UNAUTHORIZED"
+                        })),
+                    )
+                        .into_response();
                 }
             }
         }
     }
 
-    let mut builder = HttpResponse::NoContent();
-    builder
-        .insert_header(("X-Auth-Sub", user.user_id))
-        .insert_header(("X-Auth-Session", user.session_id));
-    if let Some(device_id) = user.device_id {
-        builder.insert_header(("X-Auth-Device", device_id));
+    let mut resp_headers = HeaderMap::new();
+    if let Ok(v) = HeaderValue::from_str(&user.user_id) {
+        resp_headers.insert("X-Auth-Sub", v);
     }
-    builder.finish()
+    if let Ok(v) = HeaderValue::from_str(&user.session_id) {
+        resp_headers.insert("X-Auth-Session", v);
+    }
+    if let Some(device_id) = user.device_id {
+        if let Ok(v) = HeaderValue::from_str(&device_id) {
+            resp_headers.insert("X-Auth-Device", v);
+        }
+    }
+    (StatusCode::NO_CONTENT, resp_headers).into_response()
 }
 
-#[get("/health")]
-async fn health(state: web::Data<ValidatorState>) -> HttpResponse {
+async fn health(State(state): State<ValidatorState>) -> Response {
     if let Some(db) = &state.db {
         if let Err(err) = db.ping().await {
             error!("ScramDB health ping failed: {err}");
-            return HttpResponse::ServiceUnavailable().json(serde_json::json!({
-                "status": "degraded",
-                "db": "unavailable"
-            }));
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({
+                    "status": "degraded",
+                    "db": "unavailable"
+                })),
+            )
+                .into_response();
         }
     }
 
-    HttpResponse::Ok()
-        .content_type("application/json")
-        .body(r#"{"status":"ok"}"#)
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/json")],
+        r#"{"status":"ok"}"#,
+    )
+        .into_response()
 }
 
-#[actix_web::main]
+#[tokio::main]
 async fn main() -> std::io::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -111,13 +151,12 @@ async fn main() -> std::io::Result<()> {
         error!("Fail-closed JWT verifier config error: {e}");
         std::process::exit(1);
     });
-    let verifier_data = web::Data::new(verifier);
 
     let db = DbStore::from_env_optional().await.unwrap_or_else(|e| {
         error!("Fail-closed ScramDB connection error: {e}");
         std::process::exit(1);
     });
-    let state = web::Data::new(ValidatorState { db });
+    let state = ValidatorState { db, verifier };
 
     let bind_addr = env::var("JWT_VALIDATOR_BIND")
         .ok()
@@ -130,14 +169,11 @@ async fn main() -> std::io::Result<()> {
         "Starting jwt-validator"
     );
 
-    HttpServer::new(move || {
-        App::new()
-            .app_data(verifier_data.clone())
-            .app_data(state.clone())
-            .service(verify)
-            .service(health)
-    })
-    .bind(&bind_addr)?
-    .run()
-    .await
+    let app = Router::new()
+        .route("/verify", get(verify))
+        .route("/health", get(health))
+        .with_state(state);
+
+    let listener = tokio::net::TcpListener::bind(&bind_addr).await?;
+    axum::serve(listener, app).await
 }

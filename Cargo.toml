@@ -49,10 +49,10 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 uuid = { version = "1.11", features = ["v4"] }
 
 # Web, async & messaging
-actix-web = { version = "4.9", features = ["macros"] }
-actix-ws = "0.3"
+axum = { version = "0.7", features = ["ws", "macros"] }
+async-trait = "0.1"
 futures-util = "0.3"
-tokio = { version = "1.43", features = ["rt-multi-thread", "macros", "sync", "time", "signal", "fs"] }
+tokio = { version = "1.43", features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal", "fs"] }
 iggy = "0.12"
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres"] }
 

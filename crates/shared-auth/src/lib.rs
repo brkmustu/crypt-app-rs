@@ -470,61 +470,60 @@ pub struct AuthenticatedUser {
     pub claims: Claims,
 }
 
-#[cfg(feature = "actix")]
-impl actix_web::FromRequest for AuthenticatedUser {
-    type Error = actix_web::Error;
-    type Future = std::future::Ready<Result<Self, Self::Error>>;
+#[cfg(feature = "axum")]
+#[async_trait::async_trait]
+impl<S> axum::extract::FromRequestParts<S> for AuthenticatedUser
+where
+    S: Send + Sync,
+    JwtVerifier: axum::extract::FromRef<S>,
+{
+    type Rejection = axum::response::Response;
 
-    fn from_request(
-        req: &actix_web::HttpRequest,
-        _payload: &mut actix_web::dev::Payload,
-    ) -> Self::Future {
-        use actix_web::http::header;
-        use actix_web::{HttpResponse, error::InternalError, web};
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        state: &S,
+    ) -> Result<Self, Self::Rejection> {
+        use axum::Json;
+        use axum::extract::FromRef;
+        use axum::http::{StatusCode, header};
+        use axum::response::IntoResponse;
 
-        let Some(verifier) = req.app_data::<web::Data<JwtVerifier>>() else {
-            return std::future::ready(Err(InternalError::from_response(
-                "Missing JwtVerifier",
-                HttpResponse::InternalServerError().finish(),
-            )
-            .into()));
-        };
-
-        let auth_header = req
-            .headers()
+        let verifier = JwtVerifier::from_ref(state);
+        let auth_header = parts
+            .headers
             .get(header::AUTHORIZATION)
             .and_then(|v| v.to_str().ok());
-        let cookie_header = req
-            .headers()
+        let cookie_header = parts
+            .headers
             .get(header::COOKIE)
             .and_then(|v| v.to_str().ok());
 
         let Some(token) = extract_token_from_headers(auth_header, cookie_header) else {
-            return std::future::ready(Err(InternalError::from_response(
-                "Unauthorized",
-                HttpResponse::Unauthorized().json(shared_protocol::ErrorResponse {
+            return Err((
+                StatusCode::UNAUTHORIZED,
+                Json(shared_protocol::ErrorResponse {
                     error: "Authentication required".to_string(),
                     code: "UNAUTHORIZED",
                 }),
             )
-            .into()));
+                .into_response());
         };
 
         match verifier.verify(&token) {
-            Ok(claims) => std::future::ready(Ok(Self {
+            Ok(claims) => Ok(Self {
                 user_id: claims.sub.clone(),
                 session_id: claims.jti.clone(),
                 device_id: claims.device_id.clone(),
                 claims,
-            })),
-            Err(_) => std::future::ready(Err(InternalError::from_response(
-                "Invalid token",
-                HttpResponse::Unauthorized().json(shared_protocol::ErrorResponse {
+            }),
+            Err(_) => Err((
+                StatusCode::UNAUTHORIZED,
+                Json(shared_protocol::ErrorResponse {
                     error: "Invalid or expired token".to_string(),
                     code: "INVALID_TOKEN",
                 }),
             )
-            .into())),
+                .into_response()),
         }
     }
 }
