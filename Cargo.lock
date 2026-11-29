@@ -835,16 +835,16 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
 name = "clrinf-adapters"
-version = "0.2.2"
+version = "0.2.3"
 source = "registry+file:///home/burak/.cargo/local-registry/index"
-checksum = "51bf6445a0af9f79be5c41df3ee12219165ccbe0d3b837fdc6d3a698d8e7248d"
+checksum = "169d4ae0fef13779661d64b16b7db46360645e222102f1b2e326bcb01e573e33"
 dependencies = [
  "async-trait",
  "axum",
  "base64 0.22.1",
  "clrinf-core",
- "ed25519-dalek 2.2.0",
- "getrandom 0.2.17",
+ "ed25519-dalek",
+ "getrandom 0.4.3",
  "serde",
  "serde_json",
  "tokio",
@@ -854,9 +854,9 @@ dependencies = [
 
 [[package]]
 name = "clrinf-core"
-version = "0.2.2"
+version = "0.2.3"
 source = "registry+file:///home/burak/.cargo/local-registry/index"
-checksum = "2f32b6a081c28ceb4768e7593606e574061e340c698a4574480cbd7c5d3c4c61"
+checksum = "9850afc659f880508bcb492401e519a5d8e59956cf460cd2b99b54df57f83541"
 dependencies = [
  "async-trait",
  "chrono",
@@ -869,9 +869,9 @@ dependencies = [
 
 [[package]]
 name = "clrinf-parsql"
-version = "0.2.2"
+version = "0.2.3"
 source = "registry+file:///home/burak/.cargo/local-registry/index"
-checksum = "66db32f6f562b0dedd0fc322142d1da70483a98685c8bf2f410b5b583f6380a5"
+checksum = "8ad256acb5ab129eb5b150668cfa0bdf21787a3414db11a78f25862862d50ff3"
 dependencies = [
  "async-trait",
  "clrinf-adapters",
@@ -1157,22 +1157,6 @@ dependencies = [
 
 [[package]]
 name = "curve25519-dalek"
-version = "4.1.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "97fb8b7c4503de7d6ae7b42ab72a5a59857b4c937ec27a3d4539dba95b5ab2be"
-dependencies = [
- "cfg-if",
- "cpufeatures 0.2.17",
- "curve25519-dalek-derive",
- "digest 0.10.7",
- "fiat-crypto 0.2.9",
- "rustc_version",
- "subtle",
- "zeroize",
-]
-
-[[package]]
-name = "curve25519-dalek"
 version = "5.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b5eed333089e2e1c1ac8c6c0398e5e2497b4c9926ca6d0365ed1e099afa5bc23"
@@ -1181,7 +1165,7 @@ dependencies = [
  "cpufeatures 0.3.1",
  "curve25519-dalek-derive",
  "digest 0.11.3",
- "fiat-crypto 0.3.0",
+ "fiat-crypto",
  "rand_core 0.10.1",
  "rustc_version",
  "subtle",
@@ -1554,36 +1538,12 @@ checksum = "d0881ea181b1df73ff77ffaaf9c7544ecc11e82fba9b5f27b262a3c73a332555"
 
 [[package]]
 name = "ed25519"
-version = "2.2.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "115531babc129696a58c64a4fef0a8bf9e9698629fb97e9e40767d235cfbcd53"
-dependencies = [
- "pkcs8 0.10.2",
- "signature 2.2.0",
-]
-
-[[package]]
-name = "ed25519"
 version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29fcf32e6c73d1079f83ab4d782de2d81620346a5f38c6237a86a22f8368980a"
 dependencies = [
- "pkcs8 0.11.0",
- "signature 3.0.0",
-]
-
-[[package]]
-name = "ed25519-dalek"
-version = "2.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "70e796c081cee67dc755e1a36a0a172b897fab85fc3f6bc48307991f64e4eca9"
-dependencies = [
- "curve25519-dalek 4.1.3",
- "ed25519 2.2.3",
- "serde",
- "sha2 0.10.9",
- "subtle",
- "zeroize",
+ "pkcs8",
+ "signature",
 ]
 
 [[package]]
@@ -1592,12 +1552,12 @@ version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6ebaa1a2bf1290ab3bfe5a7b771d050ebffab2711c19a81691c683a5144a25de"
 dependencies = [
- "curve25519-dalek 5.0.0",
- "ed25519 3.0.0",
+ "curve25519-dalek",
+ "ed25519",
  "rand_core 0.10.1",
  "serde",
  "sha2 0.11.2",
- "signature 3.0.0",
+ "signature",
  "subtle",
  "zeroize",
 ]
@@ -1737,12 +1697,6 @@ checksum = "1e6853b52649d4ac5c0bd02320cddc5ba956bdb407c4b75a2c6b75bf51500f8c"
 dependencies = [
  "simd-adler32",
 ]
-
-[[package]]
-name = "fiat-crypto"
-version = "0.2.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "28dea519a9695b9977216879a3ebfddf92f1c08c05d984f8996aecd6ecdc811d"
 
 [[package]]
 name = "fiat-crypto"
@@ -3303,7 +3257,7 @@ dependencies = [
  "hybrid-array",
  "kem",
  "module-lattice",
- "pkcs8 0.11.0",
+ "pkcs8",
  "rand_core 0.10.1",
  "sha3",
  "shake",
@@ -3742,9 +3696,9 @@ dependencies = [
 
 [[package]]
 name = "parsql"
-version = "0.6.5"
+version = "0.6.6"
 source = "registry+file:///home/burak/.cargo/local-registry/index"
-checksum = "e9a2c3223ba6d1b55f4d79533f069088d5ac3fd6c3cdbf50a6aa2e96d3849f4b"
+checksum = "888a0abd421d148f3dac932b4685ada4defae5b80c387c7e3a857017a5a7492e"
 dependencies = [
  "parsql-core",
  "parsql-macros",
@@ -3756,9 +3710,9 @@ dependencies = [
 
 [[package]]
 name = "parsql-core"
-version = "0.6.5"
+version = "0.6.6"
 source = "registry+file:///home/burak/.cargo/local-registry/index"
-checksum = "a1f864a54c6cda01a7d2f2893d009c6f89ac44ccd10b021d8254b145d5d8f4c8"
+checksum = "fc81fb203a58723bf5eeeccdc840a645bb1c4ef3a20bc890c9dc6be9e6353b1e"
 dependencies = [
  "rusqlite",
  "thiserror 2.0.21",
@@ -3767,9 +3721,9 @@ dependencies = [
 
 [[package]]
 name = "parsql-deadpool-postgres"
-version = "0.6.5"
+version = "0.6.6"
 source = "registry+file:///home/burak/.cargo/local-registry/index"
-checksum = "1a3a3bb0bde420ac75ad5d52de841006a60baa866c09e9037c6cdd66104d2eb3"
+checksum = "9a0549f8d7eec050952062fcac91cb385f17d9a5e5ebd649b79162722f44b696"
 dependencies = [
  "async-trait",
  "deadpool-postgres",
@@ -3780,9 +3734,9 @@ dependencies = [
 
 [[package]]
 name = "parsql-macros"
-version = "0.6.5"
+version = "0.6.6"
 source = "registry+file:///home/burak/.cargo/local-registry/index"
-checksum = "ec6dee2634dc4b897f8e4e411ea97235bb02e40552750720d8e401fd290d2555"
+checksum = "091f2aa47509d2beb6fe2d1fe04980684015caa7318edceede685bea0e526289"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -3793,9 +3747,9 @@ dependencies = [
 
 [[package]]
 name = "parsql-migrations"
-version = "0.6.5"
+version = "0.6.6"
 source = "registry+file:///home/burak/.cargo/local-registry/index"
-checksum = "c46085f87415493a8cebc7064483b997b7f0905cb0207a9d69a82c9c3b59df15"
+checksum = "7309600e5e0e1f9ebe5a35a226a50f194e921b0de2bec17e3cfa521447f866d1"
 dependencies = [
  "async-trait",
  "chrono",
@@ -3812,9 +3766,9 @@ dependencies = [
 
 [[package]]
 name = "parsql-scramdb"
-version = "0.6.5"
+version = "0.6.6"
 source = "registry+file:///home/burak/.cargo/local-registry/index"
-checksum = "b84345a52bc1b96af6fb515f1c27df01856845aeda2b15e049fcc99c7c722582"
+checksum = "a4590fcda7ec67ca6cbdca1b6a541d5403b219dad662e0f137e0fe29e0d87dd4"
 dependencies = [
  "async-trait",
  "deadpool-postgres",
@@ -3831,9 +3785,9 @@ dependencies = [
 
 [[package]]
 name = "parsql-sqlite"
-version = "0.6.5"
+version = "0.6.6"
 source = "registry+file:///home/burak/.cargo/local-registry/index"
-checksum = "fa2a5259b3ceabf96f9b644958da90e87769ce05634431d2af7860f9679682f4"
+checksum = "2d72a01df1b3b807c383189916c111e1f09ffeada0287cacf5d32fa612133206"
 dependencies = [
  "async-trait",
  "parsql-core",
@@ -3844,9 +3798,9 @@ dependencies = [
 
 [[package]]
 name = "parsql-tokio-postgres"
-version = "0.6.5"
+version = "0.6.6"
 source = "registry+file:///home/burak/.cargo/local-registry/index"
-checksum = "95f53eec556fe461ee49c9b1f576dffe5dd5dd057cdd23437db712b09b000a13"
+checksum = "ea8cd542189b4db76377c5874b18fe64c39b352e12c16b0c73bcfc77f34c83f3"
 dependencies = [
  "async-trait",
  "parsql-core",
@@ -4021,16 +3975,6 @@ name = "pin-project-lite"
 version = "0.2.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c938015719552d665fd0553b90d96cd7ff58e83e4c061ca99e6bb78865a72752"
-
-[[package]]
-name = "pkcs8"
-version = "0.10.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f950b2377845cebe5cf8b5165cb3cc1a5e0fa5cfa3e1f7f55707d8fd82e0a7b7"
-dependencies = [
- "der 0.7.10",
- "spki 0.7.3",
-]
 
 [[package]]
 name = "pkcs8"
@@ -5232,7 +5176,7 @@ dependencies = [
  "chrono",
  "clrinf-adapters",
  "clrinf-core",
- "ed25519-dalek 3.0.0",
+ "ed25519-dalek",
  "getrandom 0.4.3",
  "serde",
  "serde_json",
@@ -5281,15 +5225,6 @@ checksum = "c4db69cba1110affc0e9f7bcd48bbf87b3f4fc7c61fc9155afd4c469eb3d6c1b"
 dependencies = [
  "errno",
  "libc",
-]
-
-[[package]]
-name = "signature"
-version = "2.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "77549399552de45a898a580c1b41d445bf730df867cc44e6c0233bbc4b8329de"
-dependencies = [
- "rand_core 0.6.4",
 ]
 
 [[package]]
@@ -6632,7 +6567,7 @@ dependencies = [
  "base64 0.22.1",
  "chacha20poly1305",
  "chrono",
- "ed25519-dalek 3.0.0",
+ "ed25519-dalek",
  "getrandom 0.4.3",
  "hkdf",
  "ml-kem",
@@ -7443,7 +7378,7 @@ version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e7e8131a03190127fb2263afc72b322ecadae46b6ff8c6f399ff5d02f5559af6"
 dependencies = [
- "curve25519-dalek 5.0.0",
+ "curve25519-dalek",
  "getrandom 0.4.3",
  "rand_core 0.10.1",
  "zeroize",

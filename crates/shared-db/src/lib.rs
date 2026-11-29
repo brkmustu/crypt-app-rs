@@ -145,12 +145,6 @@ struct InsertUser<'a> {
     updated_at: i64,
 }
 
-#[derive(FromRow)]
-struct VaultStateRow {
-    revision: i64,
-    created_at: i64,
-}
-
 #[derive(Filterable, Default)]
 #[table("encrypted_vaults")]
 #[result(EncryptedVaultRecord)]
@@ -179,12 +173,6 @@ struct UpdateEncryptedVault<'a> {
     user_id: &'a str,
     #[version]
     revision: i64,
-}
-
-#[derive(FromRow)]
-struct ChunkOwnerRow {
-    vault_id: String,
-    file_id: String,
 }
 
 /// Persistent ScramDB (PostgreSQL wire protocol v3) data access layer powered by `parsql` & `clrinf-parsql`.
@@ -507,7 +495,7 @@ impl DbStore {
         let existing = self
             .pool
             .fetch_optional(&sql_query!(
-                "SELECT revision, created_at FROM encrypted_vaults WHERE vault_id = :vault_id AND user_id = :user_id" => VaultStateRow,
+                "SELECT revision, created_at FROM encrypted_vaults WHERE vault_id = :vault_id AND user_id = :user_id" => (i64, i64),
                 vault_id = rec.vault_id.as_str(),
                 user_id = rec.user_id.as_str(),
             ))
@@ -535,12 +523,12 @@ impl DbStore {
 
                 Ok(to_insert)
             }
-            Some(state) => {
-                if expected_revision != Some(state.revision) || rec.revision != state.revision + 1 {
+            Some((revision, created_at)) => {
+                if expected_revision != Some(revision) || rec.revision != revision + 1 {
                     return Err(DbError::Conflict(format!(
                         "Vault revision conflict: expected {}, next {}",
-                        state.revision,
-                        state.revision + 1
+                        revision,
+                        revision + 1
                     )));
                 }
 
@@ -551,7 +539,7 @@ impl DbStore {
                     updated_at: rec.updated_at,
                     vault_id: rec.vault_id.as_str(),
                     user_id: rec.user_id.as_str(),
-                    revision: state.revision,
+                    revision,
                 };
                 if let Err(err) = self.pool.update_optimistic(&upd).await {
                     if err.is_conflict() {
@@ -563,7 +551,7 @@ impl DbStore {
                 }
 
                 let mut saved = rec.clone();
-                saved.created_at = state.created_at;
+                saved.created_at = created_at;
                 saved.deleted_at = None;
                 Ok(saved)
             }
@@ -640,16 +628,16 @@ impl DbStore {
     }
 
     pub async fn put_encrypted_chunk(&self, rec: &EncryptedChunkRecord) -> Result<(), DbError> {
-        if let Some(existing) = self
+        if let Some((vault_id, file_id)) = self
             .pool
             .fetch_optional(&sql_query!(
-                "SELECT vault_id, file_id FROM encrypted_chunks WHERE user_id = :user_id AND blob_id = :blob_id" => ChunkOwnerRow,
+                "SELECT vault_id, file_id FROM encrypted_chunks WHERE user_id = :user_id AND blob_id = :blob_id" => (String, String),
                 user_id = rec.user_id.as_str(),
                 blob_id = rec.blob_id.as_str(),
             ))
             .await?
         {
-            if existing.vault_id == rec.vault_id && existing.file_id == rec.file_id {
+            if vault_id == rec.vault_id && file_id == rec.file_id {
                 return Ok(());
             }
             return Err(DbError::Conflict(

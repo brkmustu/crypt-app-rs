@@ -286,14 +286,6 @@ struct UpsertDeviceIdentity {
     updated_at: i64,
 }
 
-#[derive(FromRow)]
-struct DeviceIdentityRow {
-    device_id: String,
-    public_identity_json: String,
-    encrypted_secret_blob: Vec<u8>,
-    updated_at: i64,
-}
-
 #[derive(Insertable, SqlParams)]
 #[table("local_vaults")]
 #[on_conflict("user_id, vault_id", do_update = "parent_vault_id, revision, vault_blob_json, updated_by_device_id, updated_at, deleted_at, sync_state")]
@@ -489,15 +481,15 @@ impl MobileStore {
             public_json.as_bytes(),
             secret_json.as_bytes(),
         )?;
-        let row = UpsertDeviceIdentity {
-            user_id: user_id.to_string(),
-            device_id: public_identity.device_id.clone(),
-            public_identity_json: public_json,
-            encrypted_secret_blob: encrypted_secret,
-            updated_at,
-        };
-
-        self.db.insert(row).await?;
+        self.db
+            .insert(UpsertDeviceIdentity {
+                user_id: user_id.to_string(),
+                device_id: public_identity.device_id.clone(),
+                public_identity_json: public_json,
+                encrypted_secret_blob: encrypted_secret,
+                updated_at,
+            })
+            .await?;
         Ok(())
     }
 
@@ -505,10 +497,10 @@ impl MobileStore {
         &self,
         user_id: &str,
     ) -> Result<Option<StoredDeviceRecord>, MobileStoreError> {
-        let Some(row) = self
+        let Some((device_id, public_identity_json, encrypted_secret_blob, updated_at)) = self
             .db
             .fetch_optional(sql_query!(
-                owned "SELECT device_id, public_identity_json, encrypted_secret_blob, updated_at FROM local_device_identities WHERE user_id = :user_id" => DeviceIdentityRow,
+                owned "SELECT device_id, public_identity_json, encrypted_secret_blob, updated_at FROM local_device_identities WHERE user_id = :user_id" => (String, String, Vec<u8>, i64),
                 user_id,
             ))
             .await?
@@ -519,22 +511,22 @@ impl MobileStore {
         let plain = self.unwrap_secret(
             "device-secret",
             user_id,
-            row.public_identity_json.as_bytes(),
-            &row.encrypted_secret_blob,
+            public_identity_json.as_bytes(),
+            &encrypted_secret_blob,
         )?;
         let secret_str = std::str::from_utf8(plain.as_slice())
             .map_err(|_| MobileStoreError::InvalidInput("Non-UTF8 device secret".into()))?;
-        let public_identity: DevicePublicIdentity = serde_json::from_str(&row.public_identity_json)?;
-        if public_identity.device_id != row.device_id {
+        let public_identity: DevicePublicIdentity = serde_json::from_str(&public_identity_json)?;
+        if public_identity.device_id != device_id {
             return Err(MobileStoreError::Crypto);
         }
 
         Ok(Some(StoredDeviceRecord {
             user_id: user_id.to_string(),
-            device_id: row.device_id,
+            device_id,
             secret_json: secret_str.to_owned(),
             public_identity,
-            updated_at: row.updated_at,
+            updated_at,
         }))
     }
 
@@ -612,19 +604,19 @@ impl MobileStore {
     ) -> Result<(), MobileStoreError> {
         let revision = i64::try_from(vault.revision)
             .map_err(|_| MobileStoreError::InvalidInput("Vault revision overflow".into()))?;
-        let row = UpsertLocalVault {
-            vault_id: vault.vault_id.clone(),
-            user_id: user_id.to_string(),
-            parent_vault_id: vault.parent_vault_id.clone(),
-            revision,
-            vault_blob_json: serde_json::to_string(vault)?,
-            updated_by_device_id: updated_by_device_id.to_string(),
-            updated_at,
-            deleted_at,
-            sync_state,
-        };
-
-        self.db.insert(row).await?;
+        self.db
+            .insert(UpsertLocalVault {
+                vault_id: vault.vault_id.clone(),
+                user_id: user_id.to_string(),
+                parent_vault_id: vault.parent_vault_id.clone(),
+                revision,
+                vault_blob_json: serde_json::to_string(vault)?,
+                updated_by_device_id: updated_by_device_id.to_string(),
+                updated_at,
+                deleted_at,
+                sync_state,
+            })
+            .await?;
         Ok(())
     }
 
