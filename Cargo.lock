@@ -835,9 +835,9 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
 name = "clrinf-adapters"
-version = "0.2.1"
-source = "registry+file:///C:/Users/Esra/.cargo/local-registry/index"
-checksum = "2dc40903e4da847eaf519f08c5ff6c0736f7e9628f5f443aae16cd7759d00e98"
+version = "0.2.2"
+source = "registry+file:///home/burak/.cargo/local-registry/index"
+checksum = "51bf6445a0af9f79be5c41df3ee12219165ccbe0d3b837fdc6d3a698d8e7248d"
 dependencies = [
  "async-trait",
  "axum",
@@ -854,9 +854,9 @@ dependencies = [
 
 [[package]]
 name = "clrinf-core"
-version = "0.2.1"
-source = "registry+file:///C:/Users/Esra/.cargo/local-registry/index"
-checksum = "646feb46be2dd1f0d691970b7b9486675a9f16174e6bf2a3b68dbbf31c2bd166"
+version = "0.2.2"
+source = "registry+file:///home/burak/.cargo/local-registry/index"
+checksum = "2f32b6a081c28ceb4768e7593606e574061e340c698a4574480cbd7c5d3c4c61"
 dependencies = [
  "async-trait",
  "chrono",
@@ -869,9 +869,9 @@ dependencies = [
 
 [[package]]
 name = "clrinf-parsql"
-version = "0.2.1"
-source = "registry+file:///C:/Users/Esra/.cargo/local-registry/index"
-checksum = "0e5b2d0de89782c898501bba3db696d191d3279c83ba12d103391eb32fc2076d"
+version = "0.2.2"
+source = "registry+file:///home/burak/.cargo/local-registry/index"
+checksum = "66db32f6f562b0dedd0fc322142d1da70483a98685c8bf2f410b5b583f6380a5"
 dependencies = [
  "async-trait",
  "clrinf-adapters",
@@ -3742,9 +3742,9 @@ dependencies = [
 
 [[package]]
 name = "parsql"
-version = "0.6.4"
-source = "registry+file:///C:/Users/Esra/.cargo/local-registry/index"
-checksum = "c5e39d5ea30e1493642f7fbcc6097a6516d77afe2bf56157ba77c12a79047372"
+version = "0.6.5"
+source = "registry+file:///home/burak/.cargo/local-registry/index"
+checksum = "e9a2c3223ba6d1b55f4d79533f069088d5ac3fd6c3cdbf50a6aa2e96d3849f4b"
 dependencies = [
  "parsql-core",
  "parsql-macros",
@@ -3756,18 +3756,20 @@ dependencies = [
 
 [[package]]
 name = "parsql-core"
-version = "0.6.4"
-source = "registry+file:///C:/Users/Esra/.cargo/local-registry/index"
-checksum = "09079839a105ddc635ef697859028924451ab454bf432a2c65e3d8ae3a11a126"
+version = "0.6.5"
+source = "registry+file:///home/burak/.cargo/local-registry/index"
+checksum = "a1f864a54c6cda01a7d2f2893d009c6f89ac44ccd10b021d8254b145d5d8f4c8"
 dependencies = [
+ "rusqlite",
  "thiserror 2.0.21",
+ "tokio-postgres",
 ]
 
 [[package]]
 name = "parsql-deadpool-postgres"
-version = "0.6.4"
-source = "registry+file:///C:/Users/Esra/.cargo/local-registry/index"
-checksum = "42583cd9775bc9def0f484398b0c3f1069a0e7cd3b23c1aa3099e2d5a160a3e8"
+version = "0.6.5"
+source = "registry+file:///home/burak/.cargo/local-registry/index"
+checksum = "1a3a3bb0bde420ac75ad5d52de841006a60baa866c09e9037c6cdd66104d2eb3"
 dependencies = [
  "async-trait",
  "deadpool-postgres",
@@ -3778,9 +3780,9 @@ dependencies = [
 
 [[package]]
 name = "parsql-macros"
-version = "0.6.4"
-source = "registry+file:///C:/Users/Esra/.cargo/local-registry/index"
-checksum = "4af3ab34bb0c813645ce65752c4a34c6aa2ce303c3079990d9c33fbc13a68f30"
+version = "0.6.5"
+source = "registry+file:///home/burak/.cargo/local-registry/index"
+checksum = "ec6dee2634dc4b897f8e4e411ea97235bb02e40552750720d8e401fd290d2555"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -3791,9 +3793,9 @@ dependencies = [
 
 [[package]]
 name = "parsql-migrations"
-version = "0.6.4"
-source = "registry+file:///C:/Users/Esra/.cargo/local-registry/index"
-checksum = "307bcfa8626429558108d2c0c5cd485cacf047dac5eca54c0a3d3b2e7b2e2b32"
+version = "0.6.5"
+source = "registry+file:///home/burak/.cargo/local-registry/index"
+checksum = "c46085f87415493a8cebc7064483b997b7f0905cb0207a9d69a82c9c3b59df15"
 dependencies = [
  "async-trait",
  "chrono",
@@ -3810,9 +3812,9 @@ dependencies = [
 
 [[package]]
 name = "parsql-scramdb"
-version = "0.6.4"
-source = "registry+file:///C:/Users/Esra/.cargo/local-registry/index"
-checksum = "4cc5f119112ffb2c17b69a51b54d0f4e99f6a462770bb9e1eace90f43840c131"
+version = "0.6.5"
+source = "registry+file:///home/burak/.cargo/local-registry/index"
+checksum = "b84345a52bc1b96af6fb515f1c27df01856845aeda2b15e049fcc99c7c722582"
 dependencies = [
  "async-trait",
  "deadpool-postgres",
@@ -3829,9 +3831,9 @@ dependencies = [
 
 [[package]]
 name = "parsql-sqlite"
-version = "0.6.4"
-source = "registry+file:///C:/Users/Esra/.cargo/local-registry/index"
-checksum = "90a1d0508d9fda778ba47b3b3894de4fd76306105cc97396dbff04eb96d232c9"
+version = "0.6.5"
+source = "registry+file:///home/burak/.cargo/local-registry/index"
+checksum = "fa2a5259b3ceabf96f9b644958da90e87769ce05634431d2af7860f9679682f4"
 dependencies = [
  "async-trait",
  "parsql-core",
@@ -3842,9 +3844,9 @@ dependencies = [
 
 [[package]]
 name = "parsql-tokio-postgres"
-version = "0.6.4"
-source = "registry+file:///C:/Users/Esra/.cargo/local-registry/index"
-checksum = "952eecc30ef9afdd823e415a86ea41fc32570686eef793d79906402b56ba04ee"
+version = "0.6.5"
+source = "registry+file:///home/burak/.cargo/local-registry/index"
+checksum = "95f53eec556fe461ee49c9b1f576dffe5dd5dd057cdd23437db712b09b000a13"
 dependencies = [
  "async-trait",
  "parsql-core",

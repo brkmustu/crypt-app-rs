@@ -341,16 +341,6 @@ struct UpsertLocalChunk {
     synced: bool,
 }
 
-#[derive(Queryable, SqlParams)]
-#[table("pending_outbox")]
-#[result(OutboxOpRecord)]
-#[select_columns]
-#[where_clause("user_id = :user_id")]
-#[order_by("created_at ASC, rowid ASC")]
-struct ListOutboxQuery {
-    user_id: String,
-}
-
 /// Embedded offline-first SQLite store for Mobile and Desktop Tauri clients, powered by `parsql`.
 #[derive(Clone)]
 pub struct MobileStore {
@@ -852,9 +842,10 @@ impl MobileStore {
     ) -> Result<Vec<OutboxOpRecord>, MobileStoreError> {
         Ok(self
             .db
-            .fetch_all(ListOutboxQuery {
-                user_id: user_id.to_string(),
-            })
+            .fetch_all(sql_query!(
+                owned "SELECT :cols(OutboxOpRecord) FROM pending_outbox WHERE user_id = :user_id ORDER BY created_at ASC, rowid ASC" => OutboxOpRecord,
+                user_id,
+            ))
             .await?)
     }
 

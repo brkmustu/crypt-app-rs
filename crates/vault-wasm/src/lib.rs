@@ -582,8 +582,7 @@ pub fn sign_auth_challenge(
     expires_at: f64,
 ) -> Result<String, JsValue> {
     if !expires_at.is_finite()
-        || expires_at < 0.0
-        || expires_at > 9_007_199_254_740_991.0
+        || !(0.0..=9_007_199_254_740_991.0).contains(&expires_at)
         || expires_at.fract() != 0.0
     {
         return Err(to_js_err("Invalid expires_at timestamp".to_string()));
