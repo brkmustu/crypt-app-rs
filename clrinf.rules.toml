@@ -42,6 +42,9 @@ schema_snapshots = [
   "crates/shared-db/parsql-schema.json",
   "crates/mobile-store/parsql-schema.json",
 ]
-migrate_lint_strict = false
+migrate_lint_strict = true
+migrate_validate = true
+# Multi-DB monorepo (ScramDB + SQLite): single [parsql] block applies migrations_dir/dialect to all
+# schema_snapshots, so per-DB drift check & mobile-store lint/validate run via explicit `parsql` commands.
 schema_drift_check = false
 run_cargo_check = true
