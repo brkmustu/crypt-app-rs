@@ -6,7 +6,10 @@ license.workspace = true
 
 [dependencies]
 chrono.workspace = true
-parsql = { workspace = true, features = ["scramdb-pool", "deadpool-postgres"] }
+clrinf-adapters.workspace = true
+clrinf-core.workspace = true
+clrinf-parsql = { workspace = true, features = ["scramdb"] }
+parsql = { workspace = true, features = ["scramdb-pool", "schema-check", "migrations-pool"] }
 serde.workspace = true
 thiserror.workspace = true
 tokio.workspace = true

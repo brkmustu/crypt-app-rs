@@ -1,4 +1,4 @@
-# Architectural guardrails for crypt-app-rs (clrinf 0.1.1 experiment)
+# Architectural guardrails for crypt-app-rs and parsql schema verification.
 
 [events.services]
 key-gate = "services/key-gate"
@@ -17,3 +17,31 @@ scope = "imports"
 paths = ["services/key-gate/src", "services/vault-relay/src", "services/jwt-validator/src"]
 pattern = "sqlx|tokio_postgres|rusqlite"
 reason = "Services must access persistence strictly through shared-db and parsql abstractions"
+
+[[forbid]]
+id = "services-no-direct-sql-query"
+paths = ["services"]
+pattern = "sql_query!"
+extensions = ["rs"]
+scope = "code"
+reason = "HTTP services must go through shared-db / DbStore instead of embedding direct SQL queries."
+
+[[forbid]]
+id = "services-no-direct-sql-exec"
+paths = ["services"]
+pattern = "sql_exec!"
+extensions = ["rs"]
+scope = "code"
+reason = "HTTP services must go through shared-db / DbStore instead of executing raw SQL directly."
+
+[parsql]
+dialect = "scramdb"
+migrations_dir = "crates/shared-db/migrations"
+schema_check = "snapshot"
+schema_snapshots = [
+  "crates/shared-db/parsql-schema.json",
+  "crates/mobile-store/parsql-schema.json",
+]
+migrate_lint_strict = false
+schema_drift_check = false
+run_cargo_check = true

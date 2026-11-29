@@ -1,0 +1,439 @@
+{
+  "schema_version": 1,
+  "dialect": "sqlite",
+  "tables": [
+    {
+      "schema": "main",
+      "name": "local_chunks",
+      "columns": [
+        {
+          "name": "user_id",
+          "data_type": "TEXT",
+          "nullable": false,
+          "default_value": null,
+          "is_primary_key": true
+        },
+        {
+          "name": "blob_id",
+          "data_type": "TEXT",
+          "nullable": false,
+          "default_value": null,
+          "is_primary_key": true
+        },
+        {
+          "name": "vault_id",
+          "data_type": "TEXT",
+          "nullable": false,
+          "default_value": null,
+          "is_primary_key": false
+        },
+        {
+          "name": "file_id",
+          "data_type": "TEXT",
+          "nullable": false,
+          "default_value": null,
+          "is_primary_key": false
+        },
+        {
+          "name": "chunk_index",
+          "data_type": "INTEGER",
+          "nullable": false,
+          "default_value": null,
+          "is_primary_key": false
+        },
+        {
+          "name": "chunk_json",
+          "data_type": "TEXT",
+          "nullable": false,
+          "default_value": null,
+          "is_primary_key": false
+        },
+        {
+          "name": "size_bytes",
+          "data_type": "INTEGER",
+          "nullable": false,
+          "default_value": null,
+          "is_primary_key": false
+        },
+        {
+          "name": "synced",
+          "data_type": "INTEGER",
+          "nullable": false,
+          "default_value": "0",
+          "is_primary_key": false
+        }
+      ],
+      "indexes": [
+        {
+          "name": "idx_local_chunks_unsynced",
+          "columns": [
+            "user_id",
+            "synced"
+          ],
+          "is_unique": false
+        },
+        {
+          "name": "sqlite_autoindex_local_chunks_1",
+          "columns": [
+            "user_id",
+            "blob_id"
+          ],
+          "is_unique": true
+        }
+      ],
+      "foreign_keys": []
+    },
+    {
+      "schema": "main",
+      "name": "local_device_identities",
+      "columns": [
+        {
+          "name": "user_id",
+          "data_type": "TEXT",
+          "nullable": false,
+          "default_value": null,
+          "is_primary_key": true
+        },
+        {
+          "name": "device_id",
+          "data_type": "TEXT",
+          "nullable": false,
+          "default_value": null,
+          "is_primary_key": false
+        },
+        {
+          "name": "public_identity_json",
+          "data_type": "TEXT",
+          "nullable": false,
+          "default_value": null,
+          "is_primary_key": false
+        },
+        {
+          "name": "encrypted_secret_blob",
+          "data_type": "BLOB",
+          "nullable": false,
+          "default_value": null,
+          "is_primary_key": false
+        },
+        {
+          "name": "encrypted_access_token",
+          "data_type": "BLOB",
+          "nullable": true,
+          "default_value": null,
+          "is_primary_key": false
+        },
+        {
+          "name": "updated_at",
+          "data_type": "INTEGER",
+          "nullable": false,
+          "default_value": null,
+          "is_primary_key": false
+        }
+      ],
+      "indexes": [
+        {
+          "name": "sqlite_autoindex_local_device_identities_1",
+          "columns": [
+            "user_id"
+          ],
+          "is_unique": true
+        }
+      ],
+      "foreign_keys": []
+    },
+    {
+      "schema": "main",
+      "name": "local_vaults",
+      "columns": [
+        {
+          "name": "user_id",
+          "data_type": "TEXT",
+          "nullable": false,
+          "default_value": null,
+          "is_primary_key": true
+        },
+        {
+          "name": "vault_id",
+          "data_type": "TEXT",
+          "nullable": false,
+          "default_value": null,
+          "is_primary_key": true
+        },
+        {
+          "name": "parent_vault_id",
+          "data_type": "TEXT",
+          "nullable": true,
+          "default_value": null,
+          "is_primary_key": false
+        },
+        {
+          "name": "revision",
+          "data_type": "INTEGER",
+          "nullable": false,
+          "default_value": null,
+          "is_primary_key": false
+        },
+        {
+          "name": "vault_blob_json",
+          "data_type": "TEXT",
+          "nullable": false,
+          "default_value": null,
+          "is_primary_key": false
+        },
+        {
+          "name": "updated_by_device_id",
+          "data_type": "TEXT",
+          "nullable": false,
+          "default_value": null,
+          "is_primary_key": false
+        },
+        {
+          "name": "updated_at",
+          "data_type": "INTEGER",
+          "nullable": false,
+          "default_value": null,
+          "is_primary_key": false
+        },
+        {
+          "name": "deleted_at",
+          "data_type": "INTEGER",
+          "nullable": true,
+          "default_value": null,
+          "is_primary_key": false
+        },
+        {
+          "name": "sync_state",
+          "data_type": "TEXT",
+          "nullable": false,
+          "default_value": null,
+          "is_primary_key": false
+        }
+      ],
+      "indexes": [
+        {
+          "name": "idx_local_vaults_user_updated",
+          "columns": [
+            "user_id",
+            "updated_at"
+          ],
+          "is_unique": false
+        },
+        {
+          "name": "sqlite_autoindex_local_vaults_1",
+          "columns": [
+            "user_id",
+            "vault_id"
+          ],
+          "is_unique": true
+        }
+      ],
+      "foreign_keys": []
+    },
+    {
+      "schema": "main",
+      "name": "pending_outbox",
+      "columns": [
+        {
+          "name": "op_id",
+          "data_type": "TEXT",
+          "nullable": false,
+          "default_value": null,
+          "is_primary_key": true
+        },
+        {
+          "name": "user_id",
+          "data_type": "TEXT",
+          "nullable": false,
+          "default_value": null,
+          "is_primary_key": false
+        },
+        {
+          "name": "kind",
+          "data_type": "TEXT",
+          "nullable": false,
+          "default_value": null,
+          "is_primary_key": false
+        },
+        {
+          "name": "entity_id",
+          "data_type": "TEXT",
+          "nullable": false,
+          "default_value": null,
+          "is_primary_key": false
+        },
+        {
+          "name": "payload_json",
+          "data_type": "TEXT",
+          "nullable": false,
+          "default_value": null,
+          "is_primary_key": false
+        },
+        {
+          "name": "created_at",
+          "data_type": "INTEGER",
+          "nullable": false,
+          "default_value": null,
+          "is_primary_key": false
+        },
+        {
+          "name": "retry_count",
+          "data_type": "INTEGER",
+          "nullable": false,
+          "default_value": "0",
+          "is_primary_key": false
+        },
+        {
+          "name": "last_error",
+          "data_type": "TEXT",
+          "nullable": true,
+          "default_value": null,
+          "is_primary_key": false
+        }
+      ],
+      "indexes": [
+        {
+          "name": "idx_pending_outbox_user_created",
+          "columns": [
+            "user_id",
+            "created_at"
+          ],
+          "is_unique": false
+        },
+        {
+          "name": "sqlite_autoindex_pending_outbox_1",
+          "columns": [
+            "op_id"
+          ],
+          "is_unique": true
+        }
+      ],
+      "foreign_keys": []
+    },
+    {
+      "schema": "main",
+      "name": "seen_transfer_ids",
+      "columns": [
+        {
+          "name": "user_id",
+          "data_type": "TEXT",
+          "nullable": false,
+          "default_value": null,
+          "is_primary_key": true
+        },
+        {
+          "name": "transfer_id",
+          "data_type": "TEXT",
+          "nullable": false,
+          "default_value": null,
+          "is_primary_key": true
+        },
+        {
+          "name": "expires_at",
+          "data_type": "INTEGER",
+          "nullable": false,
+          "default_value": null,
+          "is_primary_key": false
+        }
+      ],
+      "indexes": [
+        {
+          "name": "idx_seen_transfer_ids_user_exp",
+          "columns": [
+            "user_id",
+            "expires_at"
+          ],
+          "is_unique": false
+        },
+        {
+          "name": "sqlite_autoindex_seen_transfer_ids_1",
+          "columns": [
+            "user_id",
+            "transfer_id"
+          ],
+          "is_unique": true
+        }
+      ],
+      "foreign_keys": []
+    },
+    {
+      "schema": "main",
+      "name": "trusted_devices",
+      "columns": [
+        {
+          "name": "user_id",
+          "data_type": "TEXT",
+          "nullable": false,
+          "default_value": null,
+          "is_primary_key": true
+        },
+        {
+          "name": "device_id",
+          "data_type": "TEXT",
+          "nullable": false,
+          "default_value": null,
+          "is_primary_key": true
+        },
+        {
+          "name": "device_name",
+          "data_type": "TEXT",
+          "nullable": false,
+          "default_value": null,
+          "is_primary_key": false
+        },
+        {
+          "name": "platform",
+          "data_type": "TEXT",
+          "nullable": false,
+          "default_value": null,
+          "is_primary_key": false
+        },
+        {
+          "name": "status",
+          "data_type": "TEXT",
+          "nullable": false,
+          "default_value": null,
+          "is_primary_key": false
+        },
+        {
+          "name": "public_identity_json",
+          "data_type": "TEXT",
+          "nullable": false,
+          "default_value": null,
+          "is_primary_key": false
+        },
+        {
+          "name": "trust_cert_json",
+          "data_type": "TEXT",
+          "nullable": true,
+          "default_value": null,
+          "is_primary_key": false
+        },
+        {
+          "name": "sas_code",
+          "data_type": "TEXT",
+          "nullable": false,
+          "default_value": null,
+          "is_primary_key": false
+        },
+        {
+          "name": "updated_at",
+          "data_type": "INTEGER",
+          "nullable": false,
+          "default_value": null,
+          "is_primary_key": false
+        }
+      ],
+      "indexes": [
+        {
+          "name": "sqlite_autoindex_trusted_devices_1",
+          "columns": [
+            "user_id",
+            "device_id"
+          ],
+          "is_unique": true
+        }
+      ],
+      "foreign_keys": []
+    }
+  ]
+}

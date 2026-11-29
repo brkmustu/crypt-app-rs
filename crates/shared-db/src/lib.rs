@@ -1,13 +1,18 @@
 use std::collections::HashMap;
 use std::env;
 use std::fmt;
+use std::sync::Arc;
 
-use parsql::deadpool_postgres::traits::CrudOps as _;
+use clrinf_adapters::AppError;
+use clrinf_core::{HealthProbe, ReplayGuard};
+use clrinf_parsql::{
+    ParsqlErrorExt, ParsqlScramDbReplayGuard, ReplayResultExt, ReplaySchema, ScramDbProbe,
+};
+use parsql::migrations::AsyncMigrationRunner;
 use parsql::scramdb::prelude::*;
-use std::result::Result;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tracing::info;
+use tracing::{error, info};
 
 #[derive(Debug, Error)]
 pub enum DbError {
@@ -21,41 +26,52 @@ pub enum DbError {
     InvalidState(String),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// Bridges `shared-db` results into safe, non-leaking HTTP [`clrinf_adapters::AppError`]
+/// backed by [`clrinf_parsql::ParsqlResultExt`].
+pub trait DbResultExt<T> {
+    fn into_api_err(self) -> Result<T, AppError>;
+    fn or_conflict(self, code: &'static str) -> Result<T, AppError>;
+}
+
+impl<T> DbResultExt<T> for Result<T, DbError> {
+    fn into_api_err(self) -> Result<T, AppError> {
+        self.or_conflict("CONFLICT")
+    }
+
+    fn or_conflict(self, code: &'static str) -> Result<T, AppError> {
+        self.map_err(|err| match err {
+            DbError::Conflict(msg) => AppError::conflict_code(code, msg),
+            DbError::NotFound => AppError::not_found_code("NOT_FOUND", "Requested record was not found"),
+            DbError::InvalidState(msg) => {
+                error!(error = %msg, "ScramDB invalid record state");
+                AppError::unavailable_code("DB_UNAVAILABLE", "Database unavailable")
+            }
+            DbError::Db(parsql_err) => parsql_err
+                .into_app_error_builder()
+                .unique_conflict(code, "Resource conflict")
+                .unavailable("DB_UNAVAILABLE", "Database unavailable")
+                .build(),
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, SqlEnum)]
 #[serde(rename_all = "snake_case")]
+#[sql_enum(rename_all = "snake_case")]
 pub enum DeviceStatus {
     Trusted,
     Pending,
     Revoked,
 }
 
-impl DeviceStatus {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Trusted => "trusted",
-            Self::Pending => "pending",
-            Self::Revoked => "revoked",
-        }
-    }
-
-    pub fn parse(raw: &str) -> Result<Self, DbError> {
-        match raw {
-            "trusted" => Ok(Self::Trusted),
-            "pending" => Ok(Self::Pending),
-            "revoked" => Ok(Self::Revoked),
-            other => Err(DbError::InvalidState(format!(
-                "Unknown device status '{other}'"
-            ))),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, FromRow, Insertable, SqlParams)]
+#[table("devices")]
 pub struct DeviceRecord {
     pub device_id: String,
     pub user_id: String,
     pub device_name: String,
     pub platform: String,
+    #[column(sql_enum)]
     pub status: DeviceStatus,
     pub public_identity_json: String,
     pub trust_cert_json: Option<String>,
@@ -117,291 +133,66 @@ pub struct TransferMailboxRecord {
     pub expires_at: i64,
 }
 
-fn col_err(column: &str, err: impl fmt::Display) -> ParsqlError {
-    ParsqlError::ColumnDecode {
-        column: column.to_string(),
-        message: err.to_string(),
-    }
-}
-
-macro_rules! pg_col {
-    ($row:expr, $name:literal) => {
-        $row.try_get($name).map_err(|e| col_err($name, e))?
-    };
-}
-
-impl FromRow<PgRow> for DeviceRecord {
-    type Error = ParsqlError;
-
-    fn from_row(row: &PgRow) -> Result<Self, ParsqlError> {
-        let raw_status: String = pg_col!(row, "status");
-        Ok(Self {
-            device_id: pg_col!(row, "device_id"),
-            user_id: pg_col!(row, "user_id"),
-            device_name: pg_col!(row, "device_name"),
-            platform: pg_col!(row, "platform"),
-            status: DeviceStatus::parse(&raw_status).map_err(|e| col_err("status", e))?,
-            public_identity_json: pg_col!(row, "public_identity_json"),
-            trust_cert_json: pg_col!(row, "trust_cert_json"),
-            sas_code: pg_col!(row, "sas_code"),
-            created_at: pg_col!(row, "created_at"),
-            approved_at: pg_col!(row, "approved_at"),
-            revoked_at: pg_col!(row, "revoked_at"),
-        })
-    }
-}
-
-// --- Internal parsql Query / Command / Filter Models ---
-
-#[derive(Queryable, SqlParams)]
-#[table("users")]
-#[select("password_hash")]
-#[where_clause("username = :username")]
-struct UserByNameQuery {
-    username: String,
-}
+// --- Internal parsql Query / Filter Models ---
 
 #[derive(Insertable, SqlParams)]
 #[table("users")]
 #[on_conflict("username", do_nothing)]
-struct InsertUser {
-    username: String,
-    password_hash: String,
+struct InsertUser<'a> {
+    username: &'a str,
+    password_hash: &'a str,
     created_at: i64,
     updated_at: i64,
 }
 
-#[derive(Insertable, SqlParams)]
-#[table("tofu_bootstrap")]
-struct InsertTofuBootstrap {
-    user_id: String,
-    device_id: String,
-    bootstrapped_at: i64,
-}
-
-#[derive(Filterable, Default)]
-#[table("devices")]
-#[result(DeviceRecord)]
-#[default_order_by("created_at ASC")]
-struct DeviceFilter {
-    #[filter(op = "eq")]
-    device_id: Option<String>,
-    #[filter(op = "eq")]
-    user_id: Option<String>,
-    #[filter(op = "eq")]
-    status: Option<String>,
-    #[paginate]
-    page: Option<Pagination>,
-}
-
-#[derive(Insertable, SqlParams)]
-#[table("devices")]
-struct InsertDevice {
-    device_id: String,
-    user_id: String,
-    device_name: String,
-    platform: String,
-    status: String,
-    public_identity_json: String,
-    trust_cert_json: Option<String>,
-    sas_code: String,
+#[derive(FromRow)]
+struct VaultStateRow {
+    revision: i64,
     created_at: i64,
-    approved_at: Option<i64>,
-    revoked_at: Option<i64>,
-}
-
-#[derive(Updateable, UpdateParams)]
-#[table("devices")]
-#[update("status, trust_cert_json, approved_at")]
-#[where_clause("device_id = :device_id AND user_id = :user_id AND status = 'pending'")]
-struct ApproveDeviceUpdate {
-    status: String,
-    trust_cert_json: String,
-    approved_at: i64,
-    device_id: String,
-    user_id: String,
-}
-
-#[derive(Updateable, UpdateParams)]
-#[table("devices")]
-#[update("status, revoked_at")]
-#[where_clause("device_id = :device_id AND user_id = :user_id AND status != 'revoked'")]
-struct RevokeDeviceUpdate {
-    status: String,
-    revoked_at: i64,
-    device_id: String,
-    user_id: String,
-}
-
-#[derive(Deletable, SqlParams)]
-#[table("jwt_revocations")]
-#[where_clause("expires_at < :now_ts")]
-struct PruneJwtRevocations {
-    now_ts: i64,
-}
-
-#[derive(Insertable, SqlParams)]
-#[table("jwt_revocations")]
-#[on_conflict("jti", do_nothing)]
-struct InsertJwtRevocation {
-    jti: String,
-    expires_at: i64,
-}
-
-#[derive(Queryable, SqlParams)]
-#[table("jwt_revocations")]
-#[select("1")]
-#[where_clause("jti = :jti AND expires_at >= :now_ts")]
-struct JtiRevokedQuery {
-    jti: String,
-    now_ts: i64,
-}
-
-#[derive(Deletable, SqlParams)]
-#[table("auth_challenges")]
-#[where_clause("expires_at < :now_ts OR (user_id = :user_id AND device_id = :device_id AND used_at IS NULL)")]
-struct PruneChallenges {
-    now_ts: i64,
-    user_id: String,
-    device_id: String,
-}
-
-#[derive(Updateable, UpdateParams)]
-#[table("auth_challenges")]
-#[update("used_at")]
-#[where_clause("challenge_id = :challenge_id AND user_id = :user_id AND device_id = :device_id AND used_at IS NULL AND expires_at >= :used_at")]
-struct ConsumeChallengeUpdate {
-    used_at: i64,
-    challenge_id: String,
-    user_id: String,
-    device_id: String,
-}
-
-#[derive(Queryable, SqlParams)]
-#[table("auth_challenges")]
-#[result(AuthChallengeRecord)]
-#[where_clause("challenge_id = :challenge_id")]
-struct ChallengeByIdQuery {
-    challenge_id: String,
-}
-
-#[derive(Updateable, UpdateParams)]
-#[table("encrypted_vaults")]
-#[update("parent_vault_id, revision, vault_blob_json, updated_by_device_id, updated_at, deleted_at")]
-#[where_clause("vault_id = :vault_id AND user_id = :user_id AND revision = :expected_revision")]
-struct UpdateEncryptedVault {
-    parent_vault_id: Option<String>,
-    revision: i64,
-    vault_blob_json: String,
-    updated_by_device_id: String,
-    updated_at: i64,
-    deleted_at: Option<i64>,
-    vault_id: String,
-    user_id: String,
-    expected_revision: i64,
-}
-
-#[derive(Updateable, UpdateParams)]
-#[table("encrypted_vaults")]
-#[update("revision, deleted_at, updated_at, updated_by_device_id")]
-#[where_clause("vault_id = :vault_id AND user_id = :user_id AND revision = :expected_revision AND deleted_at IS NULL")]
-struct SoftDeleteVaultUpdate {
-    revision: i64,
-    deleted_at: i64,
-    updated_at: i64,
-    updated_by_device_id: String,
-    vault_id: String,
-    user_id: String,
-    expected_revision: i64,
 }
 
 #[derive(Filterable, Default)]
 #[table("encrypted_vaults")]
 #[result(EncryptedVaultRecord)]
+#[select_columns]
 #[default_order_by("updated_at ASC")]
-struct VaultFilter {
+struct VaultFilter<'a> {
     #[filter(op = "eq")]
-    vault_id: Option<String>,
-    #[filter(op = "eq")]
-    user_id: String,
+    user_id: &'a str,
     #[filter(op = "gte", column = "updated_at")]
     since_ts: Option<i64>,
-    #[filter(op = "is_null", column = "deleted_at")]
-    only_active: bool,
     #[paginate]
     page: Option<Pagination>,
 }
 
-#[derive(Queryable, SqlParams)]
-#[table("encrypted_chunks")]
-#[result(EncryptedChunkRecord)]
-#[where_clause("user_id = :user_id AND blob_id = :blob_id")]
-struct ChunkLookupQuery {
-    user_id: String,
-    blob_id: String,
+#[derive(Updateable, UpdateParams)]
+#[table("encrypted_vaults")]
+#[update("parent_vault_id, vault_blob_json, updated_by_device_id, updated_at")]
+#[update_expr("deleted_at = NULL")]
+#[where_clause("vault_id = :vault_id AND user_id = :user_id")]
+struct UpdateEncryptedVault<'a> {
+    parent_vault_id: Option<&'a str>,
+    vault_blob_json: &'a str,
+    updated_by_device_id: &'a str,
+    updated_at: i64,
+    vault_id: &'a str,
+    user_id: &'a str,
+    #[version]
+    revision: i64,
 }
 
-#[derive(Deletable, SqlParams)]
-#[table("transfer_mailbox")]
-#[where_clause("expires_at < :now_ts")]
-struct PruneMailboxTransfers {
-    now_ts: i64,
+#[derive(FromRow)]
+struct ChunkOwnerRow {
+    vault_id: String,
+    file_id: String,
 }
 
-#[derive(Deletable, SqlParams)]
-#[table("seen_transfers")]
-#[where_clause("expires_at < :now_ts")]
-struct PruneSeenTransfers {
-    now_ts: i64,
-}
-
-#[derive(Queryable, SqlParams)]
-#[table("seen_transfers")]
-#[select("1")]
-#[where_clause("user_id = :user_id AND transfer_id = :transfer_id")]
-struct SeenTransferQuery {
-    user_id: String,
-    transfer_id: String,
-}
-
-#[derive(Insertable, SqlParams)]
-#[table("seen_transfers")]
-struct InsertSeenTransfer {
-    user_id: String,
-    transfer_id: String,
-    expires_at: i64,
-}
-
-#[derive(Filterable, Default)]
-#[table("transfer_mailbox")]
-#[result(TransferMailboxRecord)]
-#[default_order_by("created_at ASC")]
-struct TransferMailboxFilter {
-    #[filter(op = "eq")]
-    transfer_id: Option<String>,
-    #[filter(op = "eq")]
-    user_id: String,
-    #[filter(op = "eq")]
-    recipient_device_id: String,
-    #[filter(op = "gte", column = "expires_at")]
-    min_expires_at: i64,
-    #[paginate]
-    page: Option<Pagination>,
-}
-
-#[derive(Deletable, SqlParams)]
-#[table("transfer_mailbox")]
-#[where_clause("transfer_id = :transfer_id AND user_id = :user_id AND recipient_device_id = :recipient_device_id")]
-struct PurgeMailboxAck {
-    transfer_id: String,
-    user_id: String,
-    recipient_device_id: String,
-}
-
-/// Persistent ScramDB (PostgreSQL wire protocol v3) data access layer powered by `parsql`.
+/// Persistent ScramDB (PostgreSQL wire protocol v3) data access layer powered by `parsql` & `clrinf-parsql`.
 #[derive(Clone)]
 pub struct DbStore {
     pool: Pool,
+    jwt_revocations: ParsqlScramDbReplayGuard,
+    seen_transfers: ParsqlScramDbReplayGuard,
 }
 
 impl fmt::Debug for DbStore {
@@ -416,7 +207,22 @@ impl DbStore {
     pub async fn connect(database_url: &str) -> Result<Self, DbError> {
         let cfg = ScramDbConfig::from_url(database_url);
         let pool = create_pool(&cfg)?;
-        let store = Self { pool };
+        let jwt_revocations = ParsqlScramDbReplayGuard::from_pool_with_schema(
+            pool.clone(),
+            ReplaySchema::unscoped("jwt_revocations", "jti", "expires_at"),
+        )
+        .map_err(|e| DbError::InvalidState(e.to_string()))?;
+        let seen_transfers = ParsqlScramDbReplayGuard::from_pool_with_schema(
+            pool.clone(),
+            ReplaySchema::unscoped("seen_transfers", "transfer_id", "expires_at")
+                .with_scope_column("user_id"),
+        )
+        .map_err(|e| DbError::InvalidState(e.to_string()))?;
+        let store = Self {
+            pool,
+            jwt_revocations,
+            seen_transfers,
+        };
         store.ping().await?;
         Ok(store)
     }
@@ -442,20 +248,6 @@ impl DbStore {
             .map_err(|e| DbError::Db(ParsqlError::ConnectionPool(e.to_string())))
     }
 
-    async fn count_query(&self, sql: &str, params: &[&(dyn PgToSql + Sync)]) -> Result<i64, DbError> {
-        let client = self.client().await?;
-        let row = client
-            .query_one(sql, params)
-            .await
-            .map_err(|e| DbError::Db(ParsqlError::Database(e.to_string())))?;
-        row.try_get("cnt").map_err(|e| {
-            DbError::Db(ParsqlError::ColumnDecode {
-                column: "cnt".to_string(),
-                message: e.to_string(),
-            })
-        })
-    }
-
     pub async fn ping(&self) -> Result<(), DbError> {
         let client = self.client().await?;
         client
@@ -465,150 +257,30 @@ impl DbStore {
         Ok(())
     }
 
-    /// Execute each DDL statement individually with safe handling for concurrent boot races
-    /// (`pg_type_typname_nsp_index` duplicate catalog error when multiple services start together).
-    pub async fn init_schema(&self) -> Result<(), DbError> {
-        let tables: [(&str, &str); 9] = [
-            (
-                "users",
-                "CREATE TABLE IF NOT EXISTS users (
-                    username TEXT PRIMARY KEY,
-                    password_hash TEXT NOT NULL,
-                    created_at BIGINT NOT NULL,
-                    updated_at BIGINT NOT NULL
-                )",
-            ),
-            (
-                "tofu_bootstrap",
-                "CREATE TABLE IF NOT EXISTS tofu_bootstrap (
-                    user_id TEXT PRIMARY KEY,
-                    device_id TEXT NOT NULL,
-                    bootstrapped_at BIGINT NOT NULL
-                )",
-            ),
-            (
-                "devices",
-                "CREATE TABLE IF NOT EXISTS devices (
-                    device_id TEXT PRIMARY KEY,
-                    user_id TEXT NOT NULL,
-                    device_name TEXT NOT NULL,
-                    platform TEXT NOT NULL,
-                    status TEXT NOT NULL,
-                    public_identity_json TEXT NOT NULL,
-                    trust_cert_json TEXT,
-                    sas_code TEXT NOT NULL,
-                    created_at BIGINT NOT NULL,
-                    approved_at BIGINT,
-                    revoked_at BIGINT
-                )",
-            ),
-            (
-                "jwt_revocations",
-                "CREATE TABLE IF NOT EXISTS jwt_revocations (
-                    jti TEXT PRIMARY KEY,
-                    expires_at BIGINT NOT NULL
-                )",
-            ),
-            (
-                "auth_challenges",
-                "CREATE TABLE IF NOT EXISTS auth_challenges (
-                    challenge_id TEXT PRIMARY KEY,
-                    user_id TEXT NOT NULL,
-                    device_id TEXT NOT NULL,
-                    nonce_b64 TEXT NOT NULL,
-                    created_at BIGINT NOT NULL,
-                    expires_at BIGINT NOT NULL,
-                    used_at BIGINT
-                )",
-            ),
-            (
-                "encrypted_vaults",
-                "CREATE TABLE IF NOT EXISTS encrypted_vaults (
-                    vault_id TEXT NOT NULL,
-                    user_id TEXT NOT NULL,
-                    parent_vault_id TEXT,
-                    revision BIGINT NOT NULL,
-                    vault_blob_json TEXT NOT NULL,
-                    updated_by_device_id TEXT NOT NULL,
-                    created_at BIGINT NOT NULL,
-                    updated_at BIGINT NOT NULL,
-                    deleted_at BIGINT,
-                    PRIMARY KEY (user_id, vault_id)
-                )",
-            ),
-            (
-                "encrypted_chunks",
-                "CREATE TABLE IF NOT EXISTS encrypted_chunks (
-                    user_id TEXT NOT NULL,
-                    blob_id TEXT NOT NULL,
-                    vault_id TEXT NOT NULL,
-                    file_id TEXT NOT NULL,
-                    chunk_index INTEGER NOT NULL,
-                    chunk_json TEXT NOT NULL,
-                    size_bytes BIGINT NOT NULL,
-                    created_at BIGINT NOT NULL,
-                    PRIMARY KEY (user_id, blob_id)
-                )",
-            ),
-            (
-                "transfer_mailbox",
-                "CREATE TABLE IF NOT EXISTS transfer_mailbox (
-                    transfer_id TEXT NOT NULL,
-                    user_id TEXT NOT NULL,
-                    sender_device_id TEXT NOT NULL,
-                    recipient_device_id TEXT NOT NULL,
-                    mode TEXT NOT NULL,
-                    envelope_sha256 TEXT NOT NULL,
-                    envelope_json TEXT NOT NULL,
-                    created_at BIGINT NOT NULL,
-                    expires_at BIGINT NOT NULL,
-                    PRIMARY KEY (user_id, transfer_id)
-                )",
-            ),
-            (
-                "seen_transfers",
-                "CREATE TABLE IF NOT EXISTS seen_transfers (
-                    user_id TEXT NOT NULL,
-                    transfer_id TEXT NOT NULL,
-                    expires_at BIGINT NOT NULL,
-                    PRIMARY KEY (user_id, transfer_id)
-                )",
-            ),
-        ];
-
-        for (name, ddl) in tables {
-            self.ensure_table(name, ddl).await?;
-        }
-        Ok(())
+    pub fn health_probe(&self) -> Arc<dyn HealthProbe> {
+        Arc::new(ScramDbProbe::from_pool("scramdb", self.pool.clone()))
     }
 
-    async fn ensure_table(&self, name: &str, ddl: &str) -> Result<(), DbError> {
-        let client = self.client().await?;
-        let probe = format!("SELECT 1 FROM {name} LIMIT 1");
-        if client.query_opt(&probe, &[]).await.is_ok() {
-            return Ok(());
-        }
-
-        for attempt in 0..5 {
-            match client.batch_execute(ddl).await {
-                Ok(()) => return Ok(()),
-                Err(err) => {
-                    let msg = err.to_string();
-                    let is_concurrent_ddl =
-                        msg.contains("pg_type_typname_nsp_index") || msg.contains("23505");
-                    if is_concurrent_ddl && attempt < 4 {
-                        tokio::time::sleep(std::time::Duration::from_millis(
-                            80 * (attempt + 1) as u64,
-                        ))
-                        .await;
-                        if client.query_opt(&probe, &[]).await.is_ok() {
-                            return Ok(());
-                        }
-                        continue;
-                    }
-                    return Err(DbError::Db(ParsqlError::Database(msg)));
-                }
-            }
+    /// Apply the embedded Faz 2 schema via `parsql::migrations::AsyncMigrationRunner`
+    /// (with concurrent startup retry and advisory-lock graceful fallback on ScramDB).
+    pub async fn init_schema(&self) -> Result<(), DbError> {
+        let mut runner = AsyncMigrationRunner::new();
+        runner.add_sql(
+            1,
+            "initial_schema",
+            include_str!("../migrations/001_initial_schema.sql"),
+        );
+        let report = runner
+            .run_pool(&self.pool)
+            .await
+            .map_err(|e| DbError::Db(ParsqlError::Database(e.to_string())))?;
+        if let Some(failure) = report.failed.first() {
+            return Err(DbError::Db(ParsqlError::Database(
+                failure
+                    .error
+                    .clone()
+                    .unwrap_or_else(|| "Schema migration failed".to_string()),
+            )));
         }
         Ok(())
     }
@@ -618,11 +290,11 @@ impl DbStore {
         users: &HashMap<String, String>,
         now_ts: i64,
     ) -> Result<(), DbError> {
-        let batch: Vec<InsertUser> = users
+        let batch: Vec<InsertUser<'_>> = users
             .iter()
             .map(|(username, password_hash)| InsertUser {
-                username: username.clone(),
-                password_hash: password_hash.clone(),
+                username: username.as_str(),
+                password_hash: password_hash.as_str(),
                 created_at: now_ts,
                 updated_at: now_ts,
             })
@@ -632,32 +304,33 @@ impl DbStore {
     }
 
     pub async fn get_user_password_hash(&self, username: &str) -> Result<Option<String>, DbError> {
-        let rows = self
+        Ok(self
             .pool
-            .select_all(
-                &UserByNameQuery {
-                    username: username.to_string(),
-                },
-                |r| Ok(pg_col!(r, "password_hash")),
-            )
-            .await?;
-        Ok(rows.into_iter().next())
+            .fetch_scalar_opt(&sql_query!(
+                "SELECT password_hash FROM users WHERE username = :username" => String,
+                username
+            ))
+            .await?)
     }
 
     pub async fn count_trusted_devices(&self, user_id: &str) -> Result<i64, DbError> {
-        self.count_query(
-            "SELECT COUNT(*) AS cnt FROM devices WHERE user_id = $1 AND status = 'trusted'",
-            &[&user_id],
-        )
-        .await
+        Ok(self
+            .pool
+            .fetch_scalar(&sql_query!(
+                "SELECT COUNT(*) FROM devices WHERE user_id = :user_id AND status = 'trusted'" => i64,
+                user_id
+            ))
+            .await?)
     }
 
     pub async fn count_all_devices(&self, user_id: &str) -> Result<i64, DbError> {
-        self.count_query(
-            "SELECT COUNT(*) AS cnt FROM devices WHERE user_id = $1",
-            &[&user_id],
-        )
-        .await
+        Ok(self
+            .pool
+            .fetch_scalar(&sql_query!(
+                "SELECT COUNT(*) FROM devices WHERE user_id = :user_id" => i64,
+                user_id
+            ))
+            .await?)
     }
 
     /// Atomically claim the one-time TOFU first-device slot for `user_id`.
@@ -670,15 +343,16 @@ impl DbStore {
     ) -> Result<bool, DbError> {
         match self
             .pool
-            .insert(&InsertTofuBootstrap {
-                user_id: user_id.to_string(),
-                device_id: device_id.to_string(),
-                bootstrapped_at: now_ts,
-            })
+            .exec(&sql_exec!(
+                "INSERT INTO tofu_bootstrap (user_id, device_id, bootstrapped_at) VALUES (:user_id, :device_id, :now_ts)",
+                user_id,
+                device_id,
+                now_ts,
+            ))
             .await
         {
             Ok(_) => Ok(true),
-            Err(err) if is_unique_violation(&err) => Ok(false),
+            Err(err) if err.is_unique_violation() => Ok(false),
             Err(err) => Err(DbError::Db(err)),
         }
     }
@@ -686,23 +360,20 @@ impl DbStore {
     pub async fn get_device(&self, device_id: &str) -> Result<Option<DeviceRecord>, DbError> {
         Ok(self
             .pool
-            .filter(&DeviceFilter {
-                device_id: Some(device_id.to_string()),
-                ..Default::default()
-            })
-            .await?
-            .into_iter()
-            .next())
+            .fetch_optional(&sql_query!(
+                "SELECT :cols(DeviceRecord) FROM devices WHERE device_id = :device_id" => DeviceRecord,
+                device_id
+            ))
+            .await?)
     }
 
     pub async fn list_devices_for_user(&self, user_id: &str) -> Result<Vec<DeviceRecord>, DbError> {
         Ok(self
             .pool
-            .filter(&DeviceFilter {
-                user_id: Some(user_id.to_string()),
-                page: Some(Pagination::new(Some(100), None)),
-                ..Default::default()
-            })
+            .fetch_all(&sql_query!(
+                "SELECT :cols(DeviceRecord) FROM devices WHERE user_id = :user_id ORDER BY created_at ASC LIMIT 100" => DeviceRecord,
+                user_id
+            ))
             .await?)
     }
 
@@ -714,24 +385,8 @@ impl DbStore {
             )));
         }
 
-        if let Err(err) = self
-            .pool
-            .insert(&InsertDevice {
-                device_id: rec.device_id.clone(),
-                user_id: rec.user_id.clone(),
-                device_name: rec.device_name.clone(),
-                platform: rec.platform.clone(),
-                status: rec.status.as_str().to_string(),
-                public_identity_json: rec.public_identity_json.clone(),
-                trust_cert_json: rec.trust_cert_json.clone(),
-                sas_code: rec.sas_code.clone(),
-                created_at: rec.created_at,
-                approved_at: rec.approved_at,
-                revoked_at: rec.revoked_at,
-            })
-            .await
-        {
-            if is_unique_violation(&err) {
+        if let Err(err) = self.pool.insert(rec).await {
+            if err.is_unique_violation() {
                 return Err(DbError::Conflict(format!(
                     "Device '{}' is already registered",
                     rec.device_id
@@ -752,13 +407,13 @@ impl DbStore {
     ) -> Result<bool, DbError> {
         let affected = self
             .pool
-            .update(&ApproveDeviceUpdate {
-                status: "trusted".to_string(),
-                trust_cert_json: trust_cert_json.to_string(),
+            .exec(&sql_exec!(
+                "UPDATE devices SET status = 'trusted', trust_cert_json = :trust_cert_json, approved_at = :approved_at WHERE device_id = :device_id AND user_id = :user_id AND status = 'pending'",
+                trust_cert_json,
                 approved_at,
-                device_id: device_id.to_string(),
-                user_id: user_id.to_string(),
-            })
+                device_id,
+                user_id,
+            ))
             .await?;
         Ok(affected == 1)
     }
@@ -771,62 +426,53 @@ impl DbStore {
     ) -> Result<bool, DbError> {
         let affected = self
             .pool
-            .update(&RevokeDeviceUpdate {
-                status: "revoked".to_string(),
+            .exec(&sql_exec!(
+                "UPDATE devices SET status = 'revoked', revoked_at = :revoked_at WHERE device_id = :device_id AND user_id = :user_id AND status != 'revoked'",
                 revoked_at,
-                device_id: device_id.to_string(),
-                user_id: user_id.to_string(),
-            })
+                device_id,
+                user_id,
+            ))
             .await?;
         Ok(affected == 1)
     }
 
     pub async fn is_device_trusted(&self, user_id: &str, device_id: &str) -> Result<bool, DbError> {
-        let rows = self
+        Ok(self
             .pool
-            .filter(&DeviceFilter {
-                device_id: Some(device_id.to_string()),
-                user_id: Some(user_id.to_string()),
-                status: Some("trusted".to_string()),
-                ..Default::default()
-            })
-            .await?;
-        Ok(!rows.is_empty())
+            .fetch_exists(&sql_query!(
+                "SELECT 1 FROM devices WHERE device_id = :device_id AND user_id = :user_id AND status = 'trusted'",
+                device_id,
+                user_id,
+            ))
+            .await?)
     }
 
     pub async fn revoke_jti(&self, jti: &str, expires_at: i64) -> Result<(), DbError> {
-        let now_ts = chrono::Utc::now().timestamp();
-        self.pool.delete(&PruneJwtRevocations { now_ts }).await?;
-        self.pool
-            .insert(&InsertJwtRevocation {
-                jti: jti.to_string(),
-                expires_at: expires_at.saturating_add(5),
-            })
-            .await?;
+        let _ = self.jwt_revocations.purge_expired().await;
+        let exp_ms = expires_at.saturating_add(5).saturating_mul(1000);
+        self.jwt_revocations
+            .revoke("", jti, exp_ms)
+            .await
+            .into_parsql_error()?;
         Ok(())
     }
 
-    pub async fn is_jti_revoked(&self, jti: &str, now_ts: i64) -> Result<bool, DbError> {
-        let rows = self
-            .pool
-            .select_all(
-                &JtiRevokedQuery {
-                    jti: jti.to_string(),
-                    now_ts,
-                },
-                |_| Ok(()),
-            )
-            .await?;
-        Ok(!rows.is_empty())
+    pub async fn is_jti_revoked(&self, jti: &str, _now_ts: i64) -> Result<bool, DbError> {
+        Ok(self
+            .jwt_revocations
+            .is_revoked("", jti)
+            .await
+            .into_parsql_error()?)
     }
 
     pub async fn create_challenge(&self, rec: &AuthChallengeRecord) -> Result<(), DbError> {
         self.pool
-            .delete(&PruneChallenges {
-                now_ts: rec.created_at,
-                user_id: rec.user_id.clone(),
-                device_id: rec.device_id.clone(),
-            })
+            .exec(&sql_exec!(
+                "DELETE FROM auth_challenges WHERE expires_at < :now_ts OR (user_id = :user_id AND device_id = :device_id AND used_at IS NULL)",
+                now_ts = rec.created_at,
+                user_id = rec.user_id.as_str(),
+                device_id = rec.device_id.as_str(),
+            ))
             .await?;
 
         self.pool.insert(rec).await?;
@@ -841,25 +487,15 @@ impl DbStore {
         device_id: &str,
         now_ts: i64,
     ) -> Result<Option<AuthChallengeRecord>, DbError> {
-        let affected = self
-            .pool
-            .update(&ConsumeChallengeUpdate {
-                used_at: now_ts,
-                challenge_id: challenge_id.to_string(),
-                user_id: user_id.to_string(),
-                device_id: device_id.to_string(),
-            })
-            .await?;
-
-        if affected != 1 {
-            return Ok(None);
-        }
-
         Ok(self
             .pool
-            .fetch_optional(&ChallengeByIdQuery {
-                challenge_id: challenge_id.to_string(),
-            })
+            .fetch_optional(&sql_query!(
+                "UPDATE auth_challenges SET used_at = :used_at WHERE challenge_id = :challenge_id AND user_id = :user_id AND device_id = :device_id AND used_at IS NULL AND expires_at >= :used_at RETURNING :cols(AuthChallengeRecord)" => AuthChallengeRecord,
+                used_at = now_ts,
+                challenge_id,
+                user_id,
+                device_id,
+            ))
             .await?)
     }
 
@@ -870,14 +506,12 @@ impl DbStore {
     ) -> Result<EncryptedVaultRecord, DbError> {
         let existing = self
             .pool
-            .filter(&VaultFilter {
-                vault_id: Some(rec.vault_id.clone()),
-                user_id: rec.user_id.clone(),
-                ..Default::default()
-            })
-            .await?
-            .into_iter()
-            .next();
+            .fetch_optional(&sql_query!(
+                "SELECT revision, created_at FROM encrypted_vaults WHERE vault_id = :vault_id AND user_id = :user_id" => VaultStateRow,
+                vault_id = rec.vault_id.as_str(),
+                user_id = rec.user_id.as_str(),
+            ))
+            .await?;
 
         match existing {
             None => {
@@ -891,7 +525,7 @@ impl DbStore {
                 let mut to_insert = rec.clone();
                 to_insert.deleted_at = None;
                 if let Err(err) = self.pool.insert(&to_insert).await {
-                    if is_unique_violation(&err) {
+                    if err.is_unique_violation() {
                         return Err(DbError::Conflict(
                             "Concurrent vault creation conflict".to_string(),
                         ));
@@ -910,25 +544,22 @@ impl DbStore {
                     )));
                 }
 
-                let affected = self
-                    .pool
-                    .update(&UpdateEncryptedVault {
-                        parent_vault_id: rec.parent_vault_id.clone(),
-                        revision: rec.revision,
-                        vault_blob_json: rec.vault_blob_json.clone(),
-                        updated_by_device_id: rec.updated_by_device_id.clone(),
-                        updated_at: rec.updated_at,
-                        deleted_at: None,
-                        vault_id: rec.vault_id.clone(),
-                        user_id: rec.user_id.clone(),
-                        expected_revision: state.revision,
-                    })
-                    .await?;
-
-                if affected != 1 {
-                    return Err(DbError::Conflict(
-                        "Concurrent vault revision conflict".to_string(),
-                    ));
+                let upd = UpdateEncryptedVault {
+                    parent_vault_id: rec.parent_vault_id.as_deref(),
+                    vault_blob_json: rec.vault_blob_json.as_str(),
+                    updated_by_device_id: rec.updated_by_device_id.as_str(),
+                    updated_at: rec.updated_at,
+                    vault_id: rec.vault_id.as_str(),
+                    user_id: rec.user_id.as_str(),
+                    revision: state.revision,
+                };
+                if let Err(err) = self.pool.update_optimistic(&upd).await {
+                    if err.is_conflict() {
+                        return Err(DbError::Conflict(
+                            "Concurrent vault revision conflict".to_string(),
+                        ));
+                    }
+                    return Err(DbError::Db(err));
                 }
 
                 let mut saved = rec.clone();
@@ -946,22 +577,22 @@ impl DbStore {
     ) -> Result<Option<EncryptedVaultRecord>, DbError> {
         Ok(self
             .pool
-            .filter(&VaultFilter {
-                vault_id: Some(vault_id.to_string()),
-                user_id: user_id.to_string(),
-                ..Default::default()
-            })
-            .await?
-            .into_iter()
-            .next())
+            .fetch_optional(&sql_query!(
+                "SELECT :cols(EncryptedVaultRecord) FROM encrypted_vaults WHERE vault_id = :vault_id AND user_id = :user_id" => EncryptedVaultRecord,
+                vault_id,
+                user_id,
+            ))
+            .await?)
     }
 
     pub async fn count_user_vaults(&self, user_id: &str) -> Result<i64, DbError> {
-        self.count_query(
-            "SELECT COUNT(*) AS cnt FROM encrypted_vaults WHERE user_id = $1",
-            &[&user_id],
-        )
-        .await
+        Ok(self
+            .pool
+            .fetch_scalar(&sql_query!(
+                "SELECT COUNT(*) FROM encrypted_vaults WHERE user_id = :user_id" => i64,
+                user_id
+            ))
+            .await?)
     }
 
     pub async fn list_encrypted_vaults(
@@ -972,10 +603,9 @@ impl DbStore {
         Ok(self
             .pool
             .filter(&VaultFilter {
-                user_id: user_id.to_string(),
+                user_id,
                 since_ts,
                 page: Some(Pagination::new(Some(500), Some(0))),
-                ..Default::default()
             })
             .await?)
     }
@@ -987,53 +617,36 @@ impl DbStore {
         device_id: &str,
         now_ts: i64,
     ) -> Result<Option<i64>, DbError> {
-        let Some(row) = self
+        Ok(self
             .pool
-            .filter(&VaultFilter {
-                vault_id: Some(vault_id.to_string()),
-                user_id: user_id.to_string(),
-                only_active: true,
-                ..Default::default()
-            })
-            .await?
-            .into_iter()
-            .next()
-        else {
-            return Ok(None);
-        };
-        let new_rev = row.revision + 1;
-
-        let affected = self
-            .pool
-            .update(&SoftDeleteVaultUpdate {
-                revision: new_rev,
-                deleted_at: now_ts,
-                updated_at: now_ts,
-                updated_by_device_id: device_id.to_string(),
-                vault_id: vault_id.to_string(),
-                user_id: user_id.to_string(),
-                expected_revision: row.revision,
-            })
-            .await?;
-
-        Ok((affected == 1).then_some(new_rev))
+            .fetch_scalar_opt(&sql_query!(
+                "UPDATE encrypted_vaults SET revision = revision + 1, deleted_at = :now_ts, updated_at = :now_ts, updated_by_device_id = :device_id WHERE vault_id = :vault_id AND user_id = :user_id AND deleted_at IS NULL RETURNING revision" => i64,
+                now_ts,
+                device_id,
+                vault_id,
+                user_id,
+            ))
+            .await?)
     }
 
     pub async fn count_user_chunks(&self, user_id: &str) -> Result<i64, DbError> {
-        self.count_query(
-            "SELECT COUNT(*) AS cnt FROM encrypted_chunks WHERE user_id = $1",
-            &[&user_id],
-        )
-        .await
+        Ok(self
+            .pool
+            .fetch_scalar(&sql_query!(
+                "SELECT COUNT(*) FROM encrypted_chunks WHERE user_id = :user_id" => i64,
+                user_id
+            ))
+            .await?)
     }
 
     pub async fn put_encrypted_chunk(&self, rec: &EncryptedChunkRecord) -> Result<(), DbError> {
         if let Some(existing) = self
             .pool
-            .fetch_optional(&ChunkLookupQuery {
-                user_id: rec.user_id.clone(),
-                blob_id: rec.blob_id.clone(),
-            })
+            .fetch_optional(&sql_query!(
+                "SELECT vault_id, file_id FROM encrypted_chunks WHERE user_id = :user_id AND blob_id = :blob_id" => ChunkOwnerRow,
+                user_id = rec.user_id.as_str(),
+                blob_id = rec.blob_id.as_str(),
+            ))
             .await?
         {
             if existing.vault_id == rec.vault_id && existing.file_id == rec.file_id {
@@ -1045,7 +658,7 @@ impl DbStore {
         }
 
         if let Err(err) = self.pool.insert(rec).await {
-            if is_unique_violation(&err) {
+            if err.is_unique_violation() {
                 return Err(DbError::Conflict(
                     "Concurrent chunk conflict on blob_id".to_string(),
                 ));
@@ -1063,10 +676,11 @@ impl DbStore {
     ) -> Result<Option<EncryptedChunkRecord>, DbError> {
         Ok(self
             .pool
-            .fetch_optional(&ChunkLookupQuery {
-                user_id: user_id.to_string(),
-                blob_id: blob_id.to_string(),
-            })
+            .fetch_optional(&sql_query!(
+                "SELECT :cols(EncryptedChunkRecord) FROM encrypted_chunks WHERE user_id = :user_id AND blob_id = :blob_id" => EncryptedChunkRecord,
+                user_id,
+                blob_id,
+            ))
             .await?)
     }
 
@@ -1075,16 +689,25 @@ impl DbStore {
         user_id: &str,
         now_ts: i64,
     ) -> Result<i64, DbError> {
-        self.count_query(
-            "SELECT COUNT(*) AS cnt FROM transfer_mailbox WHERE user_id = $1 AND expires_at >= $2",
-            &[&user_id, &now_ts],
-        )
-        .await
+        Ok(self
+            .pool
+            .fetch_scalar(&sql_query!(
+                "SELECT COUNT(*) FROM transfer_mailbox WHERE user_id = :user_id AND expires_at >= :now_ts" => i64,
+                user_id,
+                now_ts,
+            ))
+            .await?)
     }
 
     pub async fn prune_expired_transfers(&self, now_ts: i64) -> Result<u64, DbError> {
-        let deleted = self.pool.delete(&PruneMailboxTransfers { now_ts }).await?;
-        let _ = self.pool.delete(&PruneSeenTransfers { now_ts }).await?;
+        let deleted = self
+            .pool
+            .exec(&sql_exec!(
+                "DELETE FROM transfer_mailbox WHERE expires_at < :now_ts",
+                now_ts
+            ))
+            .await?;
+        let _ = self.seen_transfers.purge_expired().await;
         Ok(deleted)
     }
 
@@ -1095,41 +718,21 @@ impl DbStore {
     ) -> Result<(), DbError> {
         self.prune_expired_transfers(now_ts).await?;
 
-        let seen = self
-            .pool
-            .select_all(
-                &SeenTransferQuery {
-                    user_id: rec.user_id.clone(),
-                    transfer_id: rec.transfer_id.clone(),
-                },
-                |_| Ok(()),
-            )
-            .await?;
-        if !seen.is_empty() {
+        let ttl_secs = u64::try_from(rec.expires_at.saturating_sub(now_ts).max(1)).unwrap_or(1);
+        let ttl_ms = ttl_secs.saturating_mul(1000);
+        let claimed = self
+            .seen_transfers
+            .claim_once(&rec.user_id, &rec.transfer_id, ttl_ms)
+            .await
+            .into_parsql_error()?;
+        if !claimed {
             return Err(DbError::Conflict(
                 "Duplicate transfer_id replay rejected".to_string(),
             ));
         }
 
-        if let Err(err) = self
-            .pool
-            .insert(&InsertSeenTransfer {
-                user_id: rec.user_id.clone(),
-                transfer_id: rec.transfer_id.clone(),
-                expires_at: rec.expires_at,
-            })
-            .await
-        {
-            if is_unique_violation(&err) {
-                return Err(DbError::Conflict(
-                    "Duplicate transfer_id replay rejected".to_string(),
-                ));
-            }
-            return Err(DbError::Db(err));
-        }
-
         if let Err(err) = self.pool.insert(rec).await {
-            if is_unique_violation(&err) {
+            if err.is_unique_violation() {
                 return Err(DbError::Conflict(
                     "Duplicate transfer_id replay rejected".to_string(),
                 ));
@@ -1148,13 +751,12 @@ impl DbStore {
     ) -> Result<Vec<TransferMailboxRecord>, DbError> {
         Ok(self
             .pool
-            .filter(&TransferMailboxFilter {
-                transfer_id: None,
-                user_id: user_id.to_string(),
-                recipient_device_id: recipient_device_id.to_string(),
-                min_expires_at: now_ts,
-                page: Some(Pagination::new(Some(200), None)),
-            })
+            .fetch_all(&sql_query!(
+                "SELECT :cols(TransferMailboxRecord) FROM transfer_mailbox WHERE user_id = :user_id AND recipient_device_id = :recipient_device_id AND expires_at >= :now_ts ORDER BY created_at ASC LIMIT 200" => TransferMailboxRecord,
+                user_id,
+                recipient_device_id,
+                now_ts,
+            ))
             .await?)
     }
 
@@ -1167,16 +769,14 @@ impl DbStore {
     ) -> Result<Option<TransferMailboxRecord>, DbError> {
         Ok(self
             .pool
-            .filter(&TransferMailboxFilter {
-                transfer_id: Some(transfer_id.to_string()),
-                user_id: user_id.to_string(),
-                recipient_device_id: recipient_device_id.to_string(),
-                min_expires_at: now_ts,
-                page: None,
-            })
-            .await?
-            .into_iter()
-            .next())
+            .fetch_optional(&sql_query!(
+                "SELECT :cols(TransferMailboxRecord) FROM transfer_mailbox WHERE transfer_id = :transfer_id AND user_id = :user_id AND recipient_device_id = :recipient_device_id AND expires_at >= :now_ts" => TransferMailboxRecord,
+                transfer_id,
+                user_id,
+                recipient_device_id,
+                now_ts,
+            ))
+            .await?)
     }
 
     pub async fn purge_transfer_on_ack(
@@ -1187,17 +787,13 @@ impl DbStore {
     ) -> Result<bool, DbError> {
         let deleted = self
             .pool
-            .delete(&PurgeMailboxAck {
-                transfer_id: transfer_id.to_string(),
-                user_id: user_id.to_string(),
-                recipient_device_id: recipient_device_id.to_string(),
-            })
+            .exec(&sql_exec!(
+                "DELETE FROM transfer_mailbox WHERE transfer_id = :transfer_id AND user_id = :user_id AND recipient_device_id = :recipient_device_id",
+                transfer_id,
+                user_id,
+                recipient_device_id,
+            ))
             .await?;
         Ok(deleted == 1)
     }
-}
-
-fn is_unique_violation(err: &ParsqlError) -> bool {
-    let msg = err.to_string().to_ascii_lowercase();
-    msg.contains("23505") || msg.contains("duplicate") || msg.contains("unique")
 }

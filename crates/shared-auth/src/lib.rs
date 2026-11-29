@@ -7,10 +7,14 @@ use std::sync::{Arc, Mutex};
 
 use ed25519_dalek::SigningKey;
 use ed25519_dalek::pkcs8::spki::der::pem::LineEnding;
-use ed25519_dalek::pkcs8::{EncodePrivateKey, EncodePublicKey};
+use ed25519_dalek::pkcs8::{DecodePrivateKey, EncodePrivateKey, EncodePublicKey};
 use getrandom::SysRng;
 use getrandom::rand_core::UnwrapErr;
-use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation, decode, encode};
+use clrinf_adapters::PureEd25519TokenService;
+use clrinf_core::auth::{
+    AuthError as ClrinfAuthError, AuthResult as ClrinfAuthResult, ClaimsContext,
+    TypedTokenService,
+};
 use serde::{Deserialize, Serialize};
 use shared_protocol::SESSION_COOKIE_NAME;
 use thiserror::Error;
@@ -38,176 +42,24 @@ pub enum AuthError {
 
 #[cfg(feature = "axum")]
 pub mod api_error {
-    use axum::Json;
-    use axum::http::StatusCode;
-    use axum::response::{IntoResponse, Response};
-    use clrinf_adapters::{AppError as ClrinfAppError, propagate_context};
-    use clrinf_core::{BusinessRuleViolation, ErrorEnvelope, RequestContext};
-    use serde::Serialize;
+    pub use clrinf_adapters::AppError as ApiError;
+    use clrinf_adapters::{ContextConfig, ErrorWireFormat};
 
     pub type ApiResult<T> = Result<T, ApiError>;
 
-    #[derive(Debug, Serialize)]
-    struct WireError<'a> {
-        error: &'a str,
-        code: &'a str,
-        correlation_id: &'a str,
-        retryable: bool,
-    }
-
-    #[derive(Debug)]
-    pub struct ApiError {
-        status: StatusCode,
-        ctx: RequestContext,
-        envelope: Box<ErrorEnvelope>,
-    }
-
-    impl std::fmt::Display for ApiError {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            write!(f, "[{}] {}", self.envelope.error_code, self.envelope.message)
-        }
-    }
-
-    impl std::error::Error for ApiError {}
-
-    impl IntoResponse for ApiError {
-        fn into_response(self) -> Response {
-            let mut resp = (
-                self.status,
-                Json(WireError {
-                    error: &self.envelope.message,
-                    code: &self.envelope.error_code,
-                    correlation_id: &self.envelope.correlation_id,
-                    retryable: self.envelope.retryable,
-                }),
-            )
-                .into_response();
-            let _ = propagate_context(resp.headers_mut(), &self.ctx);
-            resp
-        }
-    }
-
-    /// Builds a valid [`RequestContext`] from an arbitrary actor identifier.
-    pub fn ctx_for_user(user_id: &str) -> RequestContext {
-        let sanitized: String = user_id
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '-'))
-            .take(128)
-            .collect();
-        let tenant = if sanitized.is_empty() {
-            "crypt-user"
-        } else {
-            sanitized.as_str()
-        };
-        RequestContext::root(tenant).unwrap_or_else(|_| {
-            RequestContext::root("crypt-user").expect("static tenant id must be valid")
-        })
-    }
-
-    impl ApiError {
-        pub fn with_ctx(
-            ctx: &RequestContext,
-            status: StatusCode,
-            code: impl Into<String>,
-            message: impl Into<String>,
-            retryable: bool,
-        ) -> Self {
-            let code = code.into();
-            let message = message.into();
-            let envelope = ErrorEnvelope::new(ctx, code, message.clone(), retryable)
-                .unwrap_or_else(|_| {
-                    let fallback = ctx_for_user("crypt-user");
-                    ErrorEnvelope::new(&fallback, "INTERNAL_ERROR", message, retryable)
-                        .expect("fallback error envelope must be valid")
-                });
-            Self {
-                status,
-                ctx: ctx.clone(),
-                envelope: Box::new(envelope),
-            }
-        }
-
-        pub fn new(status: StatusCode, code: impl Into<String>, message: impl Into<String>) -> Self {
-            let ctx = ctx_for_user("crypt-service");
-            Self::with_ctx(&ctx, status, code, message, status.is_server_error())
-        }
-
-        pub fn bad_request(code: impl Into<String>, message: impl Into<String>) -> Self {
-            Self::new(StatusCode::BAD_REQUEST, code, message)
-        }
-
-        pub fn unauthorized(code: impl Into<String>, message: impl Into<String>) -> Self {
-            Self::new(StatusCode::UNAUTHORIZED, code, message)
-        }
-
-        pub fn forbidden(code: impl Into<String>, message: impl Into<String>) -> Self {
-            Self::new(StatusCode::FORBIDDEN, code, message)
-        }
-
-        pub fn not_found(code: impl Into<String>, message: impl Into<String>) -> Self {
-            Self::new(StatusCode::NOT_FOUND, code, message)
-        }
-
-        pub fn conflict(code: impl Into<String>, message: impl Into<String>) -> Self {
-            Self::new(StatusCode::CONFLICT, code, message)
-        }
-
-        pub fn payload_too_large(code: impl Into<String>, message: impl Into<String>) -> Self {
-            Self::new(StatusCode::PAYLOAD_TOO_LARGE, code, message)
-        }
-
-        pub fn too_many_requests(code: impl Into<String>, message: impl Into<String>) -> Self {
-            Self::new(StatusCode::TOO_MANY_REQUESTS, code, message)
-        }
-
-        pub fn service_unavailable(code: impl Into<String>, message: impl Into<String>) -> Self {
-            Self::new(StatusCode::SERVICE_UNAVAILABLE, code, message)
-        }
-
-        pub fn internal(code: impl Into<String>, message: impl Into<String>) -> Self {
-            Self::new(StatusCode::INTERNAL_SERVER_ERROR, code, message)
-        }
-
-        pub fn from_violation(violation: BusinessRuleViolation, status: StatusCode) -> Self {
-            Self::new(status, violation.error_code, violation.message)
-        }
-
-        pub fn status(&self) -> StatusCode {
-            self.status
-        }
-
-        pub fn code(&self) -> &str {
-            &self.envelope.error_code
-        }
-
-        pub fn message(&self) -> &str {
-            &self.envelope.message
-        }
-    }
-
-    impl From<BusinessRuleViolation> for ApiError {
-        fn from(value: BusinessRuleViolation) -> Self {
-            Self::from_violation(value, StatusCode::BAD_REQUEST)
-        }
-    }
-
-    impl From<ClrinfAppError> for ApiError {
-        fn from(err: ClrinfAppError) -> Self {
-            match err {
-                ClrinfAppError::Unauthorized(m) => Self::unauthorized("UNAUTHORIZED", m),
-                ClrinfAppError::Forbidden(m) => Self::forbidden("FORBIDDEN", m),
-                ClrinfAppError::BadRequest(m) => Self::bad_request("BAD_REQUEST", m),
-                ClrinfAppError::NotFound(m) => Self::not_found("NOT_FOUND", m),
-                ClrinfAppError::Conflict(m) => Self::conflict("CONFLICT", m),
-                ClrinfAppError::Unavailable(m) => Self::service_unavailable("UNAVAILABLE", m),
-                ClrinfAppError::Internal(m) => Self::internal("INTERNAL_ERROR", m),
-            }
-        }
+    /// Context middleware config using compact `{ error, code, correlation_id, tenant_id, retryable }`
+    /// JSON and preserving structured error bodies such as `/health` `503` readiness payloads.
+    pub fn crypt_context_config() -> ContextConfig {
+        ContextConfig::permissive("crypt-service")
+            .with_error_format(ErrorWireFormat::ErrorFieldWithContext)
+            .with_passthrough_json_errors(true)
     }
 }
 
 #[cfg(feature = "axum")]
-pub use api_error::{ApiError, ApiResult, ctx_for_user};
+pub use api_error::{ApiError, ApiResult, crypt_context_config};
+#[cfg(feature = "axum")]
+pub use clrinf_adapters::context_middleware_with;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Claims {
@@ -220,6 +72,16 @@ pub struct Claims {
     pub iat: i64,
     pub nbf: i64,
     pub exp: i64,
+}
+
+impl ClaimsContext for Claims {
+    fn tenant_id(&self) -> Option<&str> {
+        Some(&self.sub)
+    }
+
+    fn token_id(&self) -> Option<&str> {
+        Some(&self.jti)
+    }
 }
 
 /// Shared `jti` revocation denylist with optional atomic file persistence across services.
@@ -386,7 +248,7 @@ fn save_revocations_file(path: &Path, entries: &HashMap<String, i64>) -> Result<
 
 #[derive(Clone)]
 pub struct JwtIssuer {
-    encoding_key: EncodingKey,
+    service: PureEd25519TokenService<Claims>,
     issuer: String,
     audience: String,
     ttl_secs: i64,
@@ -414,10 +276,15 @@ impl JwtIssuer {
                 "JWT TTL must be between {MIN_JWT_TTL_SECS} and {MAX_JWT_TTL_SECS} seconds"
             )));
         }
-        let encoding_key = EncodingKey::from_ed_pem(private_key_pem)
+        let pem_str = std::str::from_utf8(private_key_pem)
+            .map_err(|_| AuthError::ConfigError("Ed25519 private PEM is not valid UTF-8".to_string()))?;
+        let signing_key = SigningKey::from_pkcs8_pem(pem_str)
             .map_err(|e| AuthError::ConfigError(format!("Invalid Ed25519 private PEM: {e}")))?;
+        let seed = Zeroizing::new(signing_key.to_bytes());
+        let service = PureEd25519TokenService::<Claims>::from_seed(&seed)
+            .map_err(|e| AuthError::ConfigError(format!("Invalid Ed25519 signing key: {e}")))?;
         Ok(Self {
-            encoding_key,
+            service,
             issuer: issuer.into(),
             audience: audience.into(),
             ttl_secs,
@@ -489,8 +356,9 @@ impl JwtIssuer {
             exp,
         };
 
-        let header = Header::new(Algorithm::EdDSA);
-        let token = encode(&header, &claims, &self.encoding_key)
+        let token = self
+            .service
+            .issue_claims(&claims)
             .map_err(|_| AuthError::SigningError)?;
         Ok((Zeroizing::new(token), claims))
     }
@@ -498,15 +366,14 @@ impl JwtIssuer {
 
 #[derive(Clone)]
 pub struct JwtVerifier {
-    decoding_key: DecodingKey,
-    validation: Validation,
+    service: PureEd25519TokenService<Claims>,
     revocations: Option<RevocationStore>,
 }
 
 impl std::fmt::Debug for JwtVerifier {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("JwtVerifier")
-            .field("algorithms", &self.validation.algorithms)
+            .field("algorithm", &"EdDSA")
             .field("has_revocations", &self.revocations.is_some())
             .finish()
     }
@@ -518,20 +385,14 @@ impl JwtVerifier {
         issuer: &str,
         audience: &str,
     ) -> Result<Self, AuthError> {
-        let decoding_key = DecodingKey::from_ed_pem(public_key_pem)
-            .map_err(|e| AuthError::ConfigError(format!("Invalid Ed25519 public PEM: {e}")))?;
-
-        let mut validation = Validation::new(Algorithm::EdDSA);
-        validation.set_issuer(&[issuer]);
-        validation.set_audience(&[audience]);
-        validation.set_required_spec_claims(&["exp", "nbf", "iss", "aud", "sub"]);
-        validation.validate_exp = true;
-        validation.validate_nbf = true;
-        validation.leeway = JWT_LEEWAY_SECS as u64;
+        let service = PureEd25519TokenService::<Claims>::from_public_pem(public_key_pem)
+            .map_err(|e| AuthError::ConfigError(format!("Invalid Ed25519 public PEM: {e}")))?
+            .with_issuer(issuer)
+            .with_audience(audience)
+            .with_leeway(JWT_LEEWAY_SECS as u64);
 
         Ok(Self {
-            decoding_key,
-            validation,
+            service,
             revocations: None,
         })
     }
@@ -560,26 +421,42 @@ impl JwtVerifier {
         Ok(verifier)
     }
 
-    pub fn verify(&self, token: &str) -> Result<Claims, AuthError> {
+    fn verify_inner(&self, token: &str) -> ClrinfAuthResult<Claims> {
         let token = token.trim();
         if token.is_empty() {
-            return Err(AuthError::InvalidToken);
+            return Err(ClrinfAuthError::InvalidToken("Empty token".to_string()));
         }
 
-        let data = decode::<Claims>(token, &self.decoding_key, &self.validation)
-            .map_err(|_| AuthError::InvalidToken)?;
+        let claims = self.service.verify_claims_sync(token)?;
 
-        if data.claims.sub.trim().is_empty() || data.claims.jti.trim().is_empty() {
-            return Err(AuthError::InvalidToken);
+        if claims.sub.trim().is_empty() || claims.jti.trim().is_empty() {
+            return Err(ClrinfAuthError::InvalidToken(
+                "Missing subject or session identifier".to_string(),
+            ));
         }
 
         if let Some(store) = &self.revocations {
-            if store.is_revoked(&data.claims.jti) {
-                return Err(AuthError::InvalidToken);
+            if store.is_revoked(&claims.jti) {
+                return Err(ClrinfAuthError::SessionRevoked);
             }
         }
 
-        Ok(data.claims)
+        Ok(claims)
+    }
+
+    pub fn verify(&self, token: &str) -> Result<Claims, AuthError> {
+        self.verify_inner(token).map_err(|_| AuthError::InvalidToken)
+    }
+}
+
+impl TypedTokenService<Claims> for JwtVerifier {
+    fn verify_claims(
+        &self,
+        token: &str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ClrinfAuthResult<Claims>> + Send + '_>>
+    {
+        let result = self.verify_inner(token);
+        Box::pin(async move { result })
     }
 }
 
@@ -598,43 +475,6 @@ pub fn generate_ed25519_keypair_pem() -> Result<(Zeroizing<String>, String), Aut
     Ok((Zeroizing::new(private_pem.to_string()), public_pem))
 }
 
-/// Extract JWT from `Authorization: Bearer <token>` or `crypt_session` cookie (UTF-8 boundary safe).
-pub fn extract_token_from_headers(
-    auth_header: Option<&str>,
-    cookie_header: Option<&str>,
-) -> Option<String> {
-    if let Some(auth) = auth_header {
-        let trimmed = auth.trim();
-        if trimmed
-            .get(..7)
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("bearer "))
-        {
-            if let Some(rest) = trimmed.get(7..) {
-                let token = rest.trim();
-                if !token.is_empty() {
-                    return Some(token.to_string());
-                }
-            }
-        }
-    }
-
-    if let Some(cookies) = cookie_header {
-        for part in cookies.split(';') {
-            let kv = part.trim();
-            if let Some((name, value)) = kv.split_once('=') {
-                if name.trim() == SESSION_COOKIE_NAME {
-                    let val = value.trim();
-                    if !val.is_empty() {
-                        return Some(val.to_string());
-                    }
-                }
-            }
-        }
-    }
-
-    None
-}
-
 #[derive(Debug, Clone)]
 pub struct AuthenticatedUser {
     pub user_id: String,
@@ -644,7 +484,6 @@ pub struct AuthenticatedUser {
 }
 
 #[cfg(feature = "axum")]
-#[async_trait::async_trait]
 impl<S> axum::extract::FromRequestParts<S> for AuthenticatedUser
 where
     S: Send + Sync,
@@ -657,24 +496,17 @@ where
         state: &S,
     ) -> Result<Self, Self::Rejection> {
         use axum::extract::FromRef;
-        use axum::http::header;
 
         let verifier = JwtVerifier::from_ref(state);
-        let auth_header = parts
-            .headers
-            .get(header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok());
-        let cookie_header = parts
-            .headers
-            .get(header::COOKIE)
-            .and_then(|v| v.to_str().ok());
-
-        let token = extract_token_from_headers(auth_header, cookie_header)
-            .ok_or_else(|| ApiError::unauthorized("UNAUTHORIZED", "Authentication required"))?;
+        let token = clrinf_adapters::security::extract_bearer_or_cookie(
+            &parts.headers,
+            Some(SESSION_COOKIE_NAME),
+        )
+        .ok_or_else(|| ApiError::unauthorized_code("UNAUTHORIZED", "Authentication required"))?;
 
         let claims = verifier
             .verify(&token)
-            .map_err(|_| ApiError::unauthorized("INVALID_TOKEN", "Invalid or expired token"))?;
+            .map_err(|_| ApiError::unauthorized_code("INVALID_TOKEN", "Invalid or expired token"))?;
 
         Ok(Self {
             user_id: claims.sub.clone(),
@@ -725,7 +557,7 @@ fn load_public_pem_from_env(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use jsonwebtoken::EncodingKey as JwtEncodingKey;
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 
     #[test]
     fn issue_and_verify_eddsa_roundtrip() {
@@ -808,33 +640,52 @@ mod tests {
             nbf: now,
             exp: now + 300,
         };
-        let hs_token = encode(
-            &Header::new(Algorithm::HS256),
-            &forged_claims,
-            &JwtEncodingKey::from_secret(pub_pem.as_bytes()).unwrap(),
-        )
-        .unwrap();
+        let header_b64 = URL_SAFE_NO_PAD.encode(br#"{"alg":"HS256","typ":"JWT"}"#);
+        let payload_b64 = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&forged_claims).unwrap());
+        let sig_b64 = URL_SAFE_NO_PAD.encode(b"forged-hmac-signature");
+        let hs_token = format!("{header_b64}.{payload_b64}.{sig_b64}");
         assert!(matches!(
             verifier_ok.verify(&hs_token),
             Err(AuthError::InvalidToken)
         ));
     }
 
+    #[cfg(feature = "axum")]
     #[test]
     fn extracts_bearer_or_cookie_token_and_handles_utf8_safely() {
+        use axum::http::{HeaderMap, HeaderValue, header};
+
+        let mut h1 = HeaderMap::new();
+        h1.insert(header::AUTHORIZATION, HeaderValue::from_static("Bearer abc.def.ghi"));
         assert_eq!(
-            extract_token_from_headers(Some("Bearer abc.def.ghi"), None),
+            clrinf_adapters::security::extract_bearer_or_cookie(&h1, Some(SESSION_COOKIE_NAME)),
             Some("abc.def.ghi".to_string())
         );
+
+        let mut h2 = HeaderMap::new();
+        h2.insert(header::COOKIE, HeaderValue::from_static("other=1; crypt_session=tok123; x=2"));
         assert_eq!(
-            extract_token_from_headers(None, Some("other=1; crypt_session=tok123; x=2")),
+            clrinf_adapters::security::extract_bearer_or_cookie(&h2, Some(SESSION_COOKIE_NAME)),
             Some("tok123".to_string())
         );
+
+        let mut h3 = HeaderMap::new();
+        h3.insert(header::AUTHORIZATION, HeaderValue::from_static("Bearer header_tok"));
+        h3.insert(header::COOKIE, HeaderValue::from_static("crypt_session=cookie_tok"));
         assert_eq!(
-            extract_token_from_headers(Some("Bearer header_tok"), Some("crypt_session=cookie_tok")),
+            clrinf_adapters::security::extract_bearer_or_cookie(&h3, Some(SESSION_COOKIE_NAME)),
             Some("header_tok".to_string())
         );
-        assert_eq!(extract_token_from_headers(Some("aaaaaa€token"), None), None);
-        assert_eq!(extract_token_from_headers(None, None), None);
+
+        let mut h4 = HeaderMap::new();
+        h4.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_bytes("aaaaaa€token".as_bytes()).unwrap(),
+        );
+        assert_eq!(clrinf_adapters::security::extract_bearer_token(&h4), None);
+        assert_eq!(
+            clrinf_adapters::security::extract_bearer_or_cookie(&HeaderMap::new(), Some(SESSION_COOKIE_NAME)),
+            None
+        );
     }
 }

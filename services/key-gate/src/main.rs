@@ -6,26 +6,30 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::extract::{DefaultBodyLimit, FromRef, Path as AxumPath, State};
+use axum::extract::{Extension, Path as AxumPath, State};
 use axum::http::{HeaderValue, StatusCode, header};
+use axum::middleware::from_fn_with_state;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use argon2::Argon2;
 use argon2::password_hash::phc::PasswordHash;
 use argon2::password_hash::{PasswordHasher, PasswordVerifier};
-use async_trait::async_trait;
 use backend::{KeyStore, PublicKeyMetadata};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
-use clrinf_core::{BusinessRule, RulePipeline, RuleResult};
+use clrinf_adapters::{
+    ConcurrencyGuard, ServiceBuilder, SessionCookieBuilder, TypedAuthConfig, VerifiedSession,
+    health_router, typed_auth_middleware, with_no_store,
+};
+use clrinf_core::auth::{AuthError as ClrinfAuthError, AuthResult as ClrinfAuthResult, SessionValidator};
+use clrinf_core::{RequestContext, RulePipeline};
 use serde::{Deserialize, Serialize};
 use shared_auth::{
-    ApiError, ApiResult, AuthenticatedUser, JwtIssuer, JwtVerifier, RevocationStore,
-    ctx_for_user, generate_ed25519_keypair_pem,
+    ApiError, ApiResult, Claims, JwtIssuer, JwtVerifier, RevocationStore,
+    crypt_context_config, generate_ed25519_keypair_pem,
 };
-use shared_db::{AuthChallengeRecord, DbError, DbStore, DeviceRecord, DeviceStatus};
+use shared_db::{AuthChallengeRecord, DbResultExt, DbStore, DeviceRecord, DeviceStatus};
 use shared_protocol::SESSION_COOKIE_NAME;
-use tokio::sync::Semaphore;
 use tracing::{error, info, warn};
 use uuid::Uuid;
 use vault_core::{
@@ -47,19 +51,50 @@ struct AuthUsersFile {
 #[derive(Clone)]
 struct AppState {
     issuer: JwtIssuer,
-    verifier: JwtVerifier,
     users: Arc<HashMap<String, String>>,
     dummy_hash: Arc<String>,
     key_meta: PublicKeyMetadata,
     cookie_secure: bool,
-    argon2_permits: Arc<Semaphore>,
+    argon2_guard: ConcurrencyGuard,
     revocations: Option<RevocationStore>,
     db: Option<DbStore>,
 }
 
-impl FromRef<AppState> for JwtVerifier {
-    fn from_ref(state: &AppState) -> Self {
-        state.verifier.clone()
+struct KeyGateSessionValidator {
+    db: Option<DbStore>,
+}
+
+impl SessionValidator<Claims> for KeyGateSessionValidator {
+    fn validate_session(
+        &self,
+        claims: &Claims,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ClrinfAuthResult<()>> + Send + '_>> {
+        let jti = claims.jti.clone();
+        let user_id = claims.sub.clone();
+        let device_id = claims.device_id.clone();
+        Box::pin(async move {
+            let Some(db) = &self.db else {
+                return Ok(());
+            };
+            let now = chrono::Utc::now().timestamp();
+            if db
+                .is_jti_revoked(&jti, now)
+                .await
+                .map_err(|e| ClrinfAuthError::Other(e.to_string()))?
+            {
+                return Err(ClrinfAuthError::SessionRevoked);
+            }
+            if let Some(dev_id) = device_id {
+                if !db
+                    .is_device_trusted(&user_id, &dev_id)
+                    .await
+                    .map_err(|e| ClrinfAuthError::Other(e.to_string()))?
+                {
+                    return Err(ClrinfAuthError::SessionRevoked);
+                }
+            }
+            Ok(())
+        })
     }
 }
 
@@ -135,151 +170,32 @@ struct DeviceListEntry {
     revoked_at: Option<i64>,
 }
 
-fn db_unavailable(context: &str, err: impl std::fmt::Display) -> ApiError {
-    error!("{context}: {err}");
-    ApiError::service_unavailable("DB_UNAVAILABLE", "Database unavailable")
-}
-
 fn require_db<'a>(db: &'a Option<DbStore>, feature: &str) -> ApiResult<&'a DbStore> {
     db.as_ref().ok_or_else(|| {
-        ApiError::service_unavailable("DB_REQUIRED", format!("{feature} requires ScramDB configuration"))
+        ApiError::unavailable_code("DB_REQUIRED", format!("{feature} requires ScramDB configuration"))
     })
 }
 
-struct RegisterDeviceInput<'a> {
-    device_name: &'a str,
-    platform: &'a str,
-    public_identity: &'a DevicePublicIdentity,
-}
-
-struct DeviceMetadataRule;
-
-#[async_trait]
-impl<'a> BusinessRule<RegisterDeviceInput<'a>> for DeviceMetadataRule {
-    fn priority(&self) -> i32 {
-        10
+fn build_session_cookie(
+    token: &str,
+    cookie_secure: bool,
+    ttl_secs: Option<i64>,
+) -> ApiResult<HeaderValue> {
+    let mut builder = SessionCookieBuilder::new(SESSION_COOKIE_NAME, token);
+    if !cookie_secure {
+        builder = builder.insecure_for_local_dev();
     }
-
-    async fn evaluate(
-        &self,
-        input: &RegisterDeviceInput<'a>,
-        _ctx: &clrinf_core::RequestContext,
-    ) -> RuleResult {
-        if input.device_name.is_empty()
-            || input.device_name.len() > 64
-            || !matches!(input.platform, "web" | "android" | "ios" | "desktop")
-        {
-            RuleResult::failed("INVALID_DEVICE_REQUEST", "Invalid device_name or platform")
-        } else {
-            RuleResult::success()
-        }
+    if let Some(secs) = ttl_secs {
+        builder = builder.with_max_age_secs(secs);
+        builder.build_header_value()
+    } else {
+        builder.build_clear_header_value()
     }
 }
 
-struct DeviceCryptoConsistencyRule;
-
-#[async_trait]
-impl<'a> BusinessRule<RegisterDeviceInput<'a>> for DeviceCryptoConsistencyRule {
-    fn priority(&self) -> i32 {
-        20
-    }
-
-    async fn evaluate(
-        &self,
-        input: &RegisterDeviceInput<'a>,
-        _ctx: &clrinf_core::RequestContext,
-    ) -> RuleResult {
-        if input.public_identity.verify_self_consistency().is_err() {
-            RuleResult::failed(
-                "INVALID_PUBLIC_IDENTITY",
-                "Device public identity failed cryptographic self-consistency",
-            )
-        } else {
-            RuleResult::success()
-        }
-    }
-}
-
-struct PopVerifyInput<'a> {
-    username: &'a str,
-    device_id: &'a str,
-    challenge_id: &'a str,
-    signature_b64: &'a str,
-}
-
-struct PopFieldsRule;
-
-#[async_trait]
-impl<'a> BusinessRule<PopVerifyInput<'a>> for PopFieldsRule {
-    fn priority(&self) -> i32 {
-        10
-    }
-
-    async fn evaluate(
-        &self,
-        input: &PopVerifyInput<'a>,
-        _ctx: &clrinf_core::RequestContext,
-    ) -> RuleResult {
-        if input.username.is_empty()
-            || input.device_id.is_empty()
-            || input.challenge_id.is_empty()
-            || input.signature_b64.is_empty()
-            || input.username.len() > 128
-            || input.device_id.len() > 128
-            || input.challenge_id.len() > 128
-            || input.signature_b64.len() > 256
-        {
-            RuleResult::failed("INVALID_CREDENTIALS", "Device authentication failed")
-        } else {
-            RuleResult::success()
-        }
-    }
-}
-
-async fn ensure_active_session(user: &AuthenticatedUser, state: &AppState) -> ApiResult<()> {
-    let Some(db) = &state.db else {
-        return Ok(());
-    };
-
-    let now = chrono::Utc::now().timestamp();
-    if db
-        .is_jti_revoked(&user.session_id, now)
-        .await
-        .map_err(|e| db_unavailable("ScramDB revocation lookup failed", e))?
-    {
-        return Err(ApiError::unauthorized("TOKEN_REVOKED", "Token has been revoked"));
-    }
-
-    if let Some(device_id) = &user.device_id {
-        let trusted = db
-            .is_device_trusted(&user.user_id, device_id)
-            .await
-            .map_err(|e| db_unavailable("ScramDB device lookup failed", e))?;
-        if !trusted {
-            return Err(ApiError::unauthorized("DEVICE_UNTRUSTED", "Device is not trusted"));
-        }
-    }
-
-    Ok(())
-}
-
-fn build_session_cookie_header(token: &str, cookie_secure: bool, ttl_secs: i64) -> HeaderValue {
-    let mut cookie = format!(
-        "{SESSION_COOKIE_NAME}={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={ttl_secs}"
-    );
-    if cookie_secure {
-        cookie.push_str("; Secure");
-    }
-    HeaderValue::from_str(&cookie).expect("valid Set-Cookie header")
-}
-
-fn with_no_store_headers(mut resp: Response, set_cookie: Option<HeaderValue>) -> Response {
-    let headers = resp.headers_mut();
-    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    headers.insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
-    if let Some(cookie) = set_cookie {
-        headers.insert(header::SET_COOKIE, cookie);
-    }
+fn with_cookie_no_store(resp: Response, set_cookie: HeaderValue) -> Response {
+    let mut resp = with_no_store(resp);
+    resp.headers_mut().insert(header::SET_COOKIE, set_cookie);
     resp
 }
 
@@ -295,26 +211,13 @@ async fn login(
         || username.len() > 128
         || password.len() > MAX_PASSWORD_BYTES
     {
-        return Err(ApiError::unauthorized("INVALID_CREDENTIALS", "Invalid credentials"));
+        return Err(ApiError::unauthorized_code("INVALID_CREDENTIALS", "Invalid credentials"));
     }
 
-    let _permit = tokio::time::timeout(
-        Duration::from_secs(2),
-        Arc::clone(&state.argon2_permits).acquire_owned(),
-    )
-    .await
-    .map_err(|_| ())
-    .and_then(|res| res.map_err(|_| ()))
-    .map_err(|()| {
-        warn!("Login rate limited due to Argon2id concurrency saturation");
-        ApiError::too_many_requests("RATE_LIMITED", "Too many concurrent login requests")
-    })?;
+    let _permit = state.argon2_guard.acquire().await?;
 
     let stored_hash_opt = if let Some(db) = &state.db {
-        db.get_user_password_hash(&username).await.map_err(|err| {
-            error!("ScramDB user lookup failed: {err}");
-            ApiError::service_unavailable("DB_UNAVAILABLE", "Authentication store unavailable")
-        })?
+        db.get_user_password_hash(&username).await.into_api_err()?
     } else {
         state.users.get(&username).cloned()
     };
@@ -334,18 +237,21 @@ async fn login(
 
     if !matches!(verify_result, Ok(true)) || !user_found {
         warn!(username = ?username, "Failed login attempt");
-        return Err(ApiError::unauthorized("INVALID_CREDENTIALS", "Invalid credentials"));
+        return Err(ApiError::unauthorized_code("INVALID_CREDENTIALS", "Invalid credentials"));
     }
 
     // Security invariant: password-only login ALWAYS mints a deviceless JWT (`device_id: None`).
     // Device-bound JWTs require Ed25519 Proof-of-Possession via `/device-auth/verify`.
     let (token, claims) = state.issuer.issue(&username).map_err(|_| {
         error!("Failed to sign JWT");
-        ApiError::internal("AUTH_ERROR", "Authentication service error")
+        ApiError::internal_code("AUTH_ERROR", "Authentication service error")
     })?;
 
-    let cookie =
-        build_session_cookie_header(token.as_str(), state.cookie_secure, state.issuer.ttl_secs());
+    let cookie = build_session_cookie(
+        token.as_str(),
+        state.cookie_secure,
+        Some(state.issuer.ttl_secs()),
+    )?;
     let access_token = (payload.include_token == Some(true)).then(|| token.to_string());
 
     info!(
@@ -354,7 +260,7 @@ async fn login(
         "User authenticated (password session)"
     );
 
-    Ok(with_no_store_headers(
+    Ok(with_cookie_no_store(
         Json(LoginResponse {
             username,
             expires_at: claims.exp,
@@ -364,110 +270,117 @@ async fn login(
             access_token,
         })
         .into_response(),
-        Some(cookie),
+        cookie,
     ))
 }
 
-async fn logout(user: AuthenticatedUser, State(state): State<AppState>) -> ApiResult<Response> {
-    ensure_active_session(&user, &state).await?;
-
+async fn logout(
+    VerifiedSession(claims): VerifiedSession<Claims>,
+    State(state): State<AppState>,
+) -> ApiResult<Response> {
     if let Some(db) = &state.db {
-        db.revoke_jti(&user.session_id, user.claims.exp)
+        db.revoke_jti(&claims.jti, claims.exp)
             .await
             .map_err(|err| {
-                error!(session_id = %user.session_id, "Failed to persist ScramDB revocation: {err}");
-                ApiError::internal("LOGOUT_ERROR", "Logout failed")
+                error!(session_id = %claims.jti, "Failed to persist ScramDB revocation: {err}");
+                ApiError::internal_code("LOGOUT_ERROR", "Logout failed")
             })?;
     }
 
     if let Some(revocations) = &state.revocations {
         revocations
-            .revoke(&user.session_id, user.claims.exp)
+            .revoke(&claims.jti, claims.exp)
             .map_err(|err| {
-                error!(session_id = %user.session_id, "Failed to persist file revocation: {err}");
-                ApiError::internal("LOGOUT_ERROR", "Logout failed")
+                error!(session_id = %claims.jti, "Failed to persist file revocation: {err}");
+                ApiError::internal_code("LOGOUT_ERROR", "Logout failed")
             })?;
     }
 
-    let cookie = build_session_cookie_header("", state.cookie_secure, 0);
-    info!(username = %user.user_id, session_id = %user.session_id, "User logged out");
+    let cookie = build_session_cookie("", state.cookie_secure, None)?;
+    info!(username = %claims.sub, session_id = %claims.jti, "User logged out");
 
-    Ok(with_no_store_headers(
+    Ok(with_cookie_no_store(
         Json(serde_json::json!({ "status": "logged_out" })).into_response(),
-        Some(cookie),
+        cookie,
     ))
 }
 
-async fn me(user: AuthenticatedUser, State(state): State<AppState>) -> ApiResult<Response> {
-    ensure_active_session(&user, &state).await?;
-
-    Ok(with_no_store_headers(
+async fn me(
+    VerifiedSession(claims): VerifiedSession<Claims>,
+    State(state): State<AppState>,
+) -> ApiResult<Response> {
+    Ok(with_no_store(
         Json(serde_json::json!({
-            "username": user.user_id,
-            "session_id": user.session_id,
-            "device_id": user.device_id,
+            "username": claims.sub,
+            "session_id": claims.jti,
+            "device_id": claims.device_id,
             "active_key_id": state.key_meta.active_key_id,
             "available_key_ids": state.key_meta.available_key_ids,
             "suite": state.key_meta.suite,
         }))
         .into_response(),
-        None,
     ))
 }
 
 async fn register_device(
-    user: AuthenticatedUser,
+    VerifiedSession(claims): VerifiedSession<Claims>,
+    Extension(ctx): Extension<RequestContext>,
     State(state): State<AppState>,
     Json(req): Json<RegisterDeviceRequest>,
 ) -> ApiResult<Response> {
-    ensure_active_session(&user, &state).await?;
     let db = require_db(&state.db, "Device registry")?;
 
     let device_name = req.device_name.trim().to_string();
     let platform = req.platform.trim().to_ascii_lowercase();
-    let ctx = ctx_for_user(&user.user_id);
 
     RulePipeline::new()
-        .add_rule(DeviceMetadataRule)
-        .add_rule(DeviceCryptoConsistencyRule)
-        .evaluate(
-            &RegisterDeviceInput {
-                device_name: &device_name,
-                platform: &platform,
-                public_identity: &req.public_identity,
+        .check_with_status(
+            10,
+            StatusCode::BAD_REQUEST.as_u16(),
+            "INVALID_DEVICE_REQUEST",
+            |in_req: &(&str, &str, &DevicePublicIdentity), _| {
+                !in_req.0.is_empty()
+                    && in_req.0.len() <= 64
+                    && matches!(in_req.1, "web" | "android" | "ios" | "desktop")
             },
-            &ctx,
+            "Invalid device_name or platform",
         )
+        .check_with_status(
+            20,
+            StatusCode::BAD_REQUEST.as_u16(),
+            "INVALID_PUBLIC_IDENTITY",
+            |in_req, _| in_req.2.verify_self_consistency().is_ok(),
+            "Device public identity failed cryptographic self-consistency",
+        )
+        .evaluate(&(device_name.as_str(), platform.as_str(), &req.public_identity), &ctx)
         .await?;
 
     let sas_code = req
         .public_identity
-        .sas_code(&user.user_id)
-        .map_err(|_| ApiError::bad_request("INVALID_PUBLIC_IDENTITY", "Failed to derive SAS verification code"))?;
+        .sas_code(&claims.sub)
+        .map_err(|_| ApiError::bad_request_code("INVALID_PUBLIC_IDENTITY", "Failed to derive SAS verification code"))?;
 
-    let device_count = db
-        .count_all_devices(&user.user_id)
-        .await
-        .map_err(|e| db_unavailable("ScramDB count_all_devices failed", e))?;
+    let device_count = db.count_all_devices(&claims.sub).await.into_api_err()?;
     if device_count >= MAX_DEVICES_PER_USER {
-        return Err(ApiError::too_many_requests(
+        return Err(ApiError::too_many_requests_code(
             "DEVICE_LIMIT_EXCEEDED",
             "Maximum registered devices per user reached",
+            None,
         ));
     }
 
     let now = chrono::Utc::now().timestamp();
     let allow_tofu = if device_count == 0 {
-        db.claim_tofu_bootstrap(&user.user_id, &req.public_identity.device_id, now)
+        db.claim_tofu_bootstrap(&claims.sub, &req.public_identity.device_id, now)
             .await
-            .map_err(|e| db_unavailable("ScramDB claim_tofu_bootstrap failed", e))?
+            .into_api_err()?
     } else {
         false
     };
 
     let (status, trust_cert_json, approved_at) = if allow_tofu {
         let cert = req.self_trust_cert.as_ref().ok_or_else(|| {
-            ApiError::bad_request(
+            ApiError::bad_request_code(
                 "SELF_CERT_REQUIRED",
                 "First device bootstrap requires a valid self-signed trust certificate",
             )
@@ -475,26 +388,26 @@ async fn register_device(
         if cert.issuer_device_id != req.public_identity.device_id
             || cert.subject != req.public_identity
             || cert.expires_at.saturating_sub(cert.issued_at) > MAX_TRUST_CERT_TTL_SECS
-            || verify_trust_cert(cert, &req.public_identity, &user.user_id, now).is_err()
+            || verify_trust_cert(cert, &req.public_identity, &claims.sub, now).is_err()
         {
-            return Err(ApiError::bad_request(
+            return Err(ApiError::bad_request_code(
                 "INVALID_TRUST_CERT",
                 "Invalid self-signed device trust certificate",
             ));
         }
         let cert_json = serde_json::to_string(cert)
-            .map_err(|_| ApiError::bad_request("INVALID_TRUST_CERT", "Failed to serialize trust certificate"))?;
+            .map_err(|_| ApiError::bad_request_code("INVALID_TRUST_CERT", "Failed to serialize trust certificate"))?;
         (DeviceStatus::Trusted, Some(cert_json), Some(now))
     } else {
         (DeviceStatus::Pending, None, None)
     };
 
     let public_identity_json = serde_json::to_string(&req.public_identity)
-        .map_err(|_| ApiError::bad_request("INVALID_PUBLIC_IDENTITY", "Failed to serialize public identity"))?;
+        .map_err(|_| ApiError::bad_request_code("INVALID_PUBLIC_IDENTITY", "Failed to serialize public identity"))?;
 
     let rec = DeviceRecord {
         device_id: req.public_identity.device_id.clone(),
-        user_id: user.user_id.clone(),
+        user_id: claims.sub.clone(),
         device_name,
         platform,
         status,
@@ -506,13 +419,10 @@ async fn register_device(
         revoked_at: None,
     };
 
-    db.insert_device(&rec).await.map_err(|err| match err {
-        DbError::Conflict(msg) => ApiError::conflict("DEVICE_EXISTS", msg),
-        other => db_unavailable("ScramDB insert_device failed", other),
-    })?;
+    db.insert_device(&rec).await.or_conflict("DEVICE_EXISTS")?;
 
     info!(
-        user_id = %user.user_id,
+        user_id = %claims.sub,
         device_id = %rec.device_id,
         status = %rec.status.as_str(),
         "Registered client device"
@@ -524,7 +434,7 @@ async fn register_device(
             "status": rec.status,
             "sas_code": sas_code,
             "qr_pairing_payload": {
-                "user_id": user.user_id,
+                "user_id": claims.sub,
                 "public_identity": req.public_identity,
                 "sas_code": rec.sas_code,
             }
@@ -534,16 +444,12 @@ async fn register_device(
 }
 
 async fn list_devices(
-    user: AuthenticatedUser,
+    VerifiedSession(claims): VerifiedSession<Claims>,
     State(state): State<AppState>,
 ) -> ApiResult<Response> {
-    ensure_active_session(&user, &state).await?;
     let db = require_db(&state.db, "Device registry")?;
 
-    let records = db
-        .list_devices_for_user(&user.user_id)
-        .await
-        .map_err(|e| db_unavailable("ScramDB list_devices_for_user failed", e))?;
+    let records = db.list_devices_for_user(&claims.sub).await.into_api_err()?;
 
     let mut entries = Vec::with_capacity(records.len());
     for rec in records {
@@ -573,55 +479,53 @@ async fn list_devices(
 }
 
 async fn approve_device(
-    user: AuthenticatedUser,
+    VerifiedSession(claims): VerifiedSession<Claims>,
     State(state): State<AppState>,
     Json(req): Json<ApproveDeviceRequest>,
 ) -> ApiResult<Response> {
-    ensure_active_session(&user, &state).await?;
     let db = require_db(&state.db, "Device registry")?;
 
-    let caller_device_id = user.device_id.as_deref().ok_or_else(|| {
-        ApiError::forbidden(
+    let caller_device_id = claims.device_id.as_deref().ok_or_else(|| {
+        ApiError::forbidden_code(
             "TRUSTED_DEVICE_REQUIRED",
             "Approving a new device requires an active trusted-device session",
         )
     })?;
 
-    let caller_record = match db.get_device(caller_device_id).await {
-        Ok(Some(rec)) if rec.user_id == user.user_id && rec.status == DeviceStatus::Trusted => rec,
-        Ok(_) => return Err(ApiError::forbidden("TRUSTED_DEVICE_REQUIRED", "Caller device is not trusted")),
-        Err(err) => return Err(db_unavailable("ScramDB get_device (caller) failed", err)),
+    let caller_record = match db.get_device(caller_device_id).await.into_api_err()? {
+        Some(rec) if rec.user_id == claims.sub && rec.status == DeviceStatus::Trusted => rec,
+        _ => return Err(ApiError::forbidden_code("TRUSTED_DEVICE_REQUIRED", "Caller device is not trusted")),
     };
 
     if req.trust_cert.issuer_device_id != caller_device_id
         || req.trust_cert.subject.device_id == caller_device_id
     {
-        return Err(ApiError::bad_request(
+        return Err(ApiError::bad_request_code(
             "INVALID_TRUST_CERT",
             "Trust certificate issuer must match caller trusted device",
         ));
     }
 
     let caller_pub: DevicePublicIdentity = serde_json::from_str(&caller_record.public_identity_json)
-        .map_err(|_| ApiError::internal("CORRUPT_DEVICE_RECORD", "Stored caller device record invalid"))?;
+        .map_err(|_| ApiError::internal_code("CORRUPT_DEVICE_RECORD", "Stored caller device record invalid"))?;
 
     let target_device_id = &req.trust_cert.subject.device_id;
     let target_record = db
         .get_device(target_device_id)
         .await
-        .map_err(|e| db_unavailable("ScramDB get_device (target) failed", e))?
-        .filter(|rec| rec.user_id == user.user_id)
-        .ok_or_else(|| ApiError::not_found("DEVICE_NOT_FOUND", "Target device not found"))?;
+        .into_api_err()?
+        .filter(|rec| rec.user_id == claims.sub)
+        .ok_or_else(|| ApiError::not_found_code("DEVICE_NOT_FOUND", "Target device not found"))?;
 
     if target_record.status != DeviceStatus::Pending {
-        return Err(ApiError::conflict("DEVICE_NOT_PENDING", "Target device is not in pending state"));
+        return Err(ApiError::conflict_code("DEVICE_NOT_PENDING", "Target device is not in pending state"));
     }
 
     let target_pub: DevicePublicIdentity = serde_json::from_str(&target_record.public_identity_json)
-        .map_err(|_| ApiError::internal("CORRUPT_DEVICE_RECORD", "Stored target device record invalid"))?;
+        .map_err(|_| ApiError::internal_code("CORRUPT_DEVICE_RECORD", "Stored target device record invalid"))?;
 
     if target_pub != req.trust_cert.subject {
-        return Err(ApiError::bad_request(
+        return Err(ApiError::bad_request_code(
             "SUBJECT_MISMATCH",
             "Certificate subject does not match registered device keys",
         ));
@@ -629,27 +533,27 @@ async fn approve_device(
 
     let now = chrono::Utc::now().timestamp();
     if req.trust_cert.expires_at.saturating_sub(req.trust_cert.issued_at) > MAX_TRUST_CERT_TTL_SECS
-        || verify_trust_cert(&req.trust_cert, &caller_pub, &user.user_id, now).is_err()
+        || verify_trust_cert(&req.trust_cert, &caller_pub, &claims.sub, now).is_err()
     {
-        return Err(ApiError::bad_request(
+        return Err(ApiError::bad_request_code(
             "INVALID_TRUST_CERT",
             "Device trust certificate signature or timestamp invalid",
         ));
     }
 
     let cert_json = serde_json::to_string(&req.trust_cert)
-        .map_err(|_| ApiError::bad_request("INVALID_TRUST_CERT", "Failed to serialize trust certificate"))?;
+        .map_err(|_| ApiError::bad_request_code("INVALID_TRUST_CERT", "Failed to serialize trust certificate"))?;
 
     let approved = db
-        .approve_device(&user.user_id, target_device_id, &cert_json, now)
+        .approve_device(&claims.sub, target_device_id, &cert_json, now)
         .await
-        .map_err(|e| db_unavailable("ScramDB approve_device failed", e))?;
+        .into_api_err()?;
     if !approved {
-        return Err(ApiError::conflict("DEVICE_NOT_PENDING", "Target device status changed concurrently"));
+        return Err(ApiError::conflict_code("DEVICE_NOT_PENDING", "Target device status changed concurrently"));
     }
 
     info!(
-        user_id = %user.user_id,
+        user_id = %claims.sub,
         issuer_device_id = %caller_device_id,
         approved_device_id = %target_device_id,
         "Approved pending client device via DeviceTrustCert"
@@ -663,38 +567,25 @@ async fn approve_device(
 }
 
 async fn revoke_device_endpoint(
-    user: AuthenticatedUser,
+    VerifiedSession(claims): VerifiedSession<Claims>,
     AxumPath(target_device_id): AxumPath<String>,
     State(state): State<AppState>,
 ) -> ApiResult<Response> {
-    ensure_active_session(&user, &state).await?;
-    let caller_device_id = user.device_id.as_deref().ok_or_else(|| {
-        ApiError::forbidden(
+    if claims.device_id.is_none() {
+        return Err(ApiError::forbidden_code(
             "DEVICE_TOKEN_REQUIRED",
             "Revoking a device requires an active trusted-device PoP session",
-        )
-    })?;
+        ));
+    }
     let db = require_db(&state.db, "Device registry")?;
 
-    let trusted = db
-        .is_device_trusted(&user.user_id, caller_device_id)
-        .await
-        .map_err(|e| db_unavailable("ScramDB is_device_trusted failed on revoke", e))?;
-    if !trusted {
-        return Err(ApiError::unauthorized("DEVICE_UNTRUSTED", "Caller device is not trusted"));
-    }
-
     let now = chrono::Utc::now().timestamp();
-    let revoked = db
-        .revoke_device(&user.user_id, &target_device_id, now)
-        .await
-        .map_err(|e| db_unavailable("ScramDB revoke_device failed", e))?;
-    if !revoked {
-        return Err(ApiError::not_found("DEVICE_NOT_FOUND", "Active device not found"));
+    if !db.revoke_device(&claims.sub, &target_device_id, now).await.into_api_err()? {
+        return Err(ApiError::not_found_code("DEVICE_NOT_FOUND", "Active device not found"));
     }
 
     info!(
-        user_id = %user.user_id,
+        user_id = %claims.sub,
         revoked_device_id = %target_device_id,
         "Revoked client device"
     );
@@ -715,20 +606,16 @@ async fn device_auth_challenge(
     let username = req.username.trim().to_string();
     let device_id = req.device_id.trim().to_string();
     if username.is_empty() || device_id.is_empty() || username.len() > 128 || device_id.len() > 128 {
-        return Err(ApiError::unauthorized("INVALID_CREDENTIALS", "Authentication failed"));
+        return Err(ApiError::unauthorized_code("INVALID_CREDENTIALS", "Authentication failed"));
     }
 
-    let trusted = db
-        .is_device_trusted(&username, &device_id)
-        .await
-        .map_err(|e| db_unavailable("ScramDB is_device_trusted failed", e))?;
-    if !trusted {
-        return Err(ApiError::unauthorized("INVALID_CREDENTIALS", "Authentication failed"));
+    if !db.is_device_trusted(&username, &device_id).await.into_api_err()? {
+        return Err(ApiError::unauthorized_code("INVALID_CREDENTIALS", "Authentication failed"));
     }
 
     let mut nonce = [0u8; 32];
     getrandom::fill(&mut nonce)
-        .map_err(|_| ApiError::internal("AUTH_ERROR", "Challenge generation failed"))?;
+        .map_err(|_| ApiError::internal_code("AUTH_ERROR", "Challenge generation failed"))?;
     let nonce_b64 = BASE64.encode(nonce);
     let challenge_id = Uuid::new_v4().to_string();
     let now = chrono::Utc::now().timestamp();
@@ -743,9 +630,7 @@ async fn device_auth_challenge(
         expires_at,
     };
 
-    db.create_challenge(&rec)
-        .await
-        .map_err(|e| db_unavailable("ScramDB create_challenge failed", e))?;
+    db.create_challenge(&rec).await.into_api_err()?;
 
     Ok(Json(serde_json::json!({
         "challenge_id": challenge_id,
@@ -756,6 +641,7 @@ async fn device_auth_challenge(
 }
 
 async fn device_auth_verify(
+    Extension(ctx): Extension<RequestContext>,
     State(state): State<AppState>,
     Json(req): Json<ChallengeVerifyRequest>,
 ) -> ApiResult<Response> {
@@ -766,36 +652,37 @@ async fn device_auth_verify(
     let challenge_id = req.challenge_id.trim().to_string();
     let signature_b64 = req.signature_b64.trim();
 
-    let ctx = ctx_for_user(&username);
     RulePipeline::new()
-        .add_rule(PopFieldsRule)
-        .evaluate(
-            &PopVerifyInput {
-                username: &username,
-                device_id: &device_id,
-                challenge_id: &challenge_id,
-                signature_b64,
+        .check_with_status(
+            10,
+            StatusCode::UNAUTHORIZED.as_u16(),
+            "INVALID_CREDENTIALS",
+            |in_req: &[&str; 4], _| {
+                in_req.iter().all(|s| !s.is_empty())
+                    && in_req[0].len() <= 128
+                    && in_req[1].len() <= 128
+                    && in_req[2].len() <= 128
+                    && in_req[3].len() <= 256
             },
-            &ctx,
+            "Device authentication failed",
         )
-        .await
-        .map_err(|v| ApiError::from_violation(v, StatusCode::UNAUTHORIZED))?;
+        .evaluate(&[&username, &device_id, &challenge_id, signature_b64], &ctx)
+        .await?;
 
-    let device_rec = match db.get_device(&device_id).await {
-        Ok(Some(rec)) if rec.user_id == username && rec.status == DeviceStatus::Trusted => rec,
-        Ok(_) => return Err(ApiError::unauthorized("INVALID_CREDENTIALS", "Device authentication failed")),
-        Err(err) => return Err(db_unavailable("ScramDB get_device failed", err)),
+    let device_rec = match db.get_device(&device_id).await.into_api_err()? {
+        Some(rec) if rec.user_id == username && rec.status == DeviceStatus::Trusted => rec,
+        _ => return Err(ApiError::unauthorized_code("INVALID_CREDENTIALS", "Device authentication failed")),
     };
 
     let now = chrono::Utc::now().timestamp();
     let challenge = db
         .consume_challenge(&challenge_id, &username, &device_id, now)
         .await
-        .map_err(|e| db_unavailable("ScramDB consume_challenge failed", e))?
-        .ok_or_else(|| ApiError::unauthorized("INVALID_CREDENTIALS", "Device authentication failed"))?;
+        .into_api_err()?
+        .ok_or_else(|| ApiError::unauthorized_code("INVALID_CREDENTIALS", "Device authentication failed"))?;
 
     let pub_id: DevicePublicIdentity = serde_json::from_str(&device_rec.public_identity_json)
-        .map_err(|_| ApiError::internal("AUTH_ERROR", "Invalid stored device public identity"))?;
+        .map_err(|_| ApiError::internal_code("AUTH_ERROR", "Invalid stored device public identity"))?;
 
     if verify_device_auth_challenge(
         &pub_id,
@@ -808,19 +695,22 @@ async fn device_auth_verify(
     .is_err()
     {
         warn!(username = ?username, device_id = ?device_id, "Failed device Ed25519 PoP signature");
-        return Err(ApiError::unauthorized("INVALID_CREDENTIALS", "Device authentication failed"));
+        return Err(ApiError::unauthorized_code("INVALID_CREDENTIALS", "Device authentication failed"));
     }
 
     let (token, claims) = state.issuer.issue_for_device(&username, Some(&device_id)).map_err(|_| {
         error!("Failed to sign device JWT");
-        ApiError::internal("AUTH_ERROR", "Authentication service error")
+        ApiError::internal_code("AUTH_ERROR", "Authentication service error")
     })?;
 
-    let cookie =
-        build_session_cookie_header(token.as_str(), state.cookie_secure, state.issuer.ttl_secs());
+    let cookie = build_session_cookie(
+        token.as_str(),
+        state.cookie_secure,
+        Some(state.issuer.ttl_secs()),
+    )?;
     info!(username = ?username, device_id = ?device_id, session_id = %claims.jti, "Device authenticated via Ed25519 PoP");
 
-    Ok(with_no_store_headers(
+    Ok(with_cookie_no_store(
         Json(LoginResponse {
             username,
             expires_at: claims.exp,
@@ -830,18 +720,8 @@ async fn device_auth_verify(
             access_token: Some(token.to_string()),
         })
         .into_response(),
-        Some(cookie),
+        cookie,
     ))
-}
-
-async fn health(State(state): State<AppState>) -> ApiResult<Response> {
-    if let Some(db) = &state.db {
-        db.ping()
-            .await
-            .map_err(|e| db_unavailable("ScramDB health ping failed", e))?;
-    }
-
-    Ok(Json(serde_json::json!({ "status": "ok" })).into_response())
 }
 
 fn load_users_file(path: &Path) -> Result<HashMap<String, String>, String> {
@@ -1062,14 +942,21 @@ async fn main() -> std::io::Result<()> {
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "127.0.0.1:8082".to_string());
 
+    let argon2_guard = ConcurrencyGuard::new(argon2_max)
+        .with_wait_timeout(Duration::from_secs(2))
+        .with_error_code("RATE_LIMITED", "Too many concurrent login requests");
+
+    let auth_cfg = TypedAuthConfig::new(Arc::new(verifier))
+        .with_cookie_name(SESSION_COOKIE_NAME)
+        .with_session_validator(Arc::new(KeyGateSessionValidator { db: db.clone() }));
+
     let state = AppState {
         issuer,
-        verifier,
         users,
         dummy_hash,
         key_meta,
         cookie_secure,
-        argon2_permits: Arc::new(Semaphore::new(argon2_max)),
+        argon2_guard,
         revocations,
         db,
     };
@@ -1082,20 +969,33 @@ async fn main() -> std::io::Result<()> {
         "Starting key-gate"
     );
 
-    let app = Router::new()
+    let health_probes: Vec<_> = state.db.as_ref().map(DbStore::health_probe).into_iter().collect();
+
+    let public_routes = Router::new()
         .route("/login", post(login))
+        .route("/device-auth/challenge", post(device_auth_challenge))
+        .route("/device-auth/verify", post(device_auth_verify));
+
+    let authed_routes = Router::new()
         .route("/logout", post(logout))
         .route("/me", get(me))
         .route("/devices/register", post(register_device))
         .route("/devices", get(list_devices))
         .route("/devices/approve", post(approve_device))
-        .route("/devices/:device_id/revoke", post(revoke_device_endpoint))
-        .route("/device-auth/challenge", post(device_auth_challenge))
-        .route("/device-auth/verify", post(device_auth_verify))
-        .route("/health", get(health))
-        .layer(DefaultBodyLimit::max(64 * 1024))
-        .with_state(state);
+        .route("/devices/{device_id}/revoke", post(revoke_device_endpoint))
+        .route_layer(from_fn_with_state(auth_cfg, typed_auth_middleware));
+
+    let mut app = public_routes.merge(authed_routes).with_state(state);
+    if health_probes.is_empty() {
+        app = app.merge(health_router(vec![]));
+    }
 
     let listener = tokio::net::TcpListener::bind(&bind_addr).await?;
-    axum::serve(listener, app).await
+    ServiceBuilder::new()
+        .with_router(app)
+        .with_health_probes(health_probes)
+        .with_body_limit(64 * 1024)
+        .with_context(crypt_context_config())
+        .serve(listener)
+        .await
 }

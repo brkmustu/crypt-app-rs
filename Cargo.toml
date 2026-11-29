@@ -44,19 +44,18 @@ base64 = "0.22"
 # Authentication & passwords
 ed25519-dalek = { version = "3.0", features = ["pkcs8", "pem", "rand_core", "zeroize"] }
 argon2 = { version = "0.6", features = ["zeroize"] }
-jsonwebtoken = { version = "12.0", features = ["rust_crypto"] }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 uuid = { version = "1.11", features = ["v4"] }
 
 # Web, async & messaging
-axum = { version = "0.7", features = ["ws", "macros"] }
+axum = { version = "0.8", features = ["ws"] }
 futures-util = "0.3"
 tokio = { version = "1.43", features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal", "fs"] }
 iggy = "0.12"
-parsql = { version = "0.6.0", registry = "local" }
-clrinf-core = { version = "0.1.1", registry = "local" }
-clrinf-adapters = { version = "0.1.1", registry = "local" }
-async-trait = "0.1"
+parsql = { version = "0.6.3", registry = "local" }
+clrinf-core = { version = "0.2.0", registry = "local" }
+clrinf-adapters = { version = "0.2.0", registry = "local" }
+clrinf-parsql = { version = "0.2.0", registry = "local" }
 
 # Serialization, errors & observability
 serde = { version = "1.0", features = ["derive"] }

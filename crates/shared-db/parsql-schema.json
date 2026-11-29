@@ -1,0 +1,470 @@
+{
+  "schema_version": 1,
+  "dialect": "postgresql",
+  "tables": [
+    {
+      "schema": "public",
+      "name": "auth_challenges",
+      "columns": [
+        {
+          "name": "challenge_id",
+          "data_type": "TEXT",
+          "nullable": false,
+          "default_value": null,
+          "is_primary_key": true
+        },
+        {
+          "name": "user_id",
+          "data_type": "TEXT",
+          "nullable": false,
+          "default_value": null,
+          "is_primary_key": false
+        },
+        {
+          "name": "device_id",
+          "data_type": "TEXT",
+          "nullable": false,
+          "default_value": null,
+          "is_primary_key": false
+        },
+        {
+          "name": "nonce_b64",
+          "data_type": "TEXT",
+          "nullable": false,
+          "default_value": null,
+          "is_primary_key": false
+        },
+        {
+          "name": "created_at",
+          "data_type": "BIGINT",
+          "nullable": false,
+          "default_value": null,
+          "is_primary_key": false
+        },
+        {
+          "name": "expires_at",
+          "data_type": "BIGINT",
+          "nullable": false,
+          "default_value": null,
+          "is_primary_key": false
+        },
+        {
+          "name": "used_at",
+          "data_type": "BIGINT",
+          "nullable": true,
+          "default_value": null,
+          "is_primary_key": false
+        }
+      ],
+      "indexes": [],
+      "foreign_keys": []
+    },
+    {
+      "schema": "public",
+      "name": "devices",
+      "columns": [
+        {
+          "name": "device_id",
+          "data_type": "TEXT",
+          "nullable": false,
+          "default_value": null,
+          "is_primary_key": true
+        },
+        {
+          "name": "user_id",
+          "data_type": "TEXT",
+          "nullable": false,
+          "default_value": null,
+          "is_primary_key": false
+        },
+        {
+          "name": "device_name",
+          "data_type": "TEXT",
+          "nullable": false,
+          "default_value": null,
+          "is_primary_key": false
+        },
+        {
+          "name": "platform",
+          "data_type": "TEXT",
+          "nullable": false,
+          "default_value": null,
+          "is_primary_key": false
+        },
+        {
+          "name": "status",
+          "data_type": "TEXT",
+          "nullable": false,
+          "default_value": null,
+          "is_primary_key": false
+        },
+        {
+          "name": "public_identity_json",
+          "data_type": "TEXT",
+          "nullable": false,
+          "default_value": null,
+          "is_primary_key": false
+        },
+        {
+          "name": "trust_cert_json",
+          "data_type": "TEXT",
+          "nullable": true,
+          "default_value": null,
+          "is_primary_key": false
+        },
+        {
+          "name": "sas_code",
+          "data_type": "TEXT",
+          "nullable": false,
+          "default_value": null,
+          "is_primary_key": false
+        },
+        {
+          "name": "created_at",
+          "data_type": "BIGINT",
+          "nullable": false,
+          "default_value": null,
+          "is_primary_key": false
+        },
+        {
+          "name": "approved_at",
+          "data_type": "BIGINT",
+          "nullable": true,
+          "default_value": null,
+          "is_primary_key": false
+        },
+        {
+          "name": "revoked_at",
+          "data_type": "BIGINT",
+          "nullable": true,
+          "default_value": null,
+          "is_primary_key": false
+        }
+      ],
+      "indexes": [],
+      "foreign_keys": []
+    },
+    {
+      "schema": "public",
+      "name": "encrypted_chunks",
+      "columns": [
+        {
+          "name": "user_id",
+          "data_type": "TEXT",
+          "nullable": false,
+          "default_value": null,
+          "is_primary_key": true
+        },
+        {
+          "name": "blob_id",
+          "data_type": "TEXT",
+          "nullable": false,
+          "default_value": null,
+          "is_primary_key": true
+        },
+        {
+          "name": "vault_id",
+          "data_type": "TEXT",
+          "nullable": false,
+          "default_value": null,
+          "is_primary_key": false
+        },
+        {
+          "name": "file_id",
+          "data_type": "TEXT",
+          "nullable": false,
+          "default_value": null,
+          "is_primary_key": false
+        },
+        {
+          "name": "chunk_index",
+          "data_type": "INTEGER",
+          "nullable": false,
+          "default_value": null,
+          "is_primary_key": false
+        },
+        {
+          "name": "chunk_json",
+          "data_type": "TEXT",
+          "nullable": false,
+          "default_value": null,
+          "is_primary_key": false
+        },
+        {
+          "name": "size_bytes",
+          "data_type": "BIGINT",
+          "nullable": false,
+          "default_value": null,
+          "is_primary_key": false
+        },
+        {
+          "name": "created_at",
+          "data_type": "BIGINT",
+          "nullable": false,
+          "default_value": null,
+          "is_primary_key": false
+        }
+      ],
+      "indexes": [],
+      "foreign_keys": []
+    },
+    {
+      "schema": "public",
+      "name": "encrypted_vaults",
+      "columns": [
+        {
+          "name": "vault_id",
+          "data_type": "TEXT",
+          "nullable": false,
+          "default_value": null,
+          "is_primary_key": true
+        },
+        {
+          "name": "user_id",
+          "data_type": "TEXT",
+          "nullable": false,
+          "default_value": null,
+          "is_primary_key": true
+        },
+        {
+          "name": "parent_vault_id",
+          "data_type": "TEXT",
+          "nullable": true,
+          "default_value": null,
+          "is_primary_key": false
+        },
+        {
+          "name": "revision",
+          "data_type": "BIGINT",
+          "nullable": false,
+          "default_value": null,
+          "is_primary_key": false
+        },
+        {
+          "name": "vault_blob_json",
+          "data_type": "TEXT",
+          "nullable": false,
+          "default_value": null,
+          "is_primary_key": false
+        },
+        {
+          "name": "updated_by_device_id",
+          "data_type": "TEXT",
+          "nullable": false,
+          "default_value": null,
+          "is_primary_key": false
+        },
+        {
+          "name": "created_at",
+          "data_type": "BIGINT",
+          "nullable": false,
+          "default_value": null,
+          "is_primary_key": false
+        },
+        {
+          "name": "updated_at",
+          "data_type": "BIGINT",
+          "nullable": false,
+          "default_value": null,
+          "is_primary_key": false
+        },
+        {
+          "name": "deleted_at",
+          "data_type": "BIGINT",
+          "nullable": true,
+          "default_value": null,
+          "is_primary_key": false
+        }
+      ],
+      "indexes": [],
+      "foreign_keys": []
+    },
+    {
+      "schema": "public",
+      "name": "jwt_revocations",
+      "columns": [
+        {
+          "name": "jti",
+          "data_type": "TEXT",
+          "nullable": false,
+          "default_value": null,
+          "is_primary_key": true
+        },
+        {
+          "name": "expires_at",
+          "data_type": "BIGINT",
+          "nullable": false,
+          "default_value": null,
+          "is_primary_key": false
+        }
+      ],
+      "indexes": [],
+      "foreign_keys": []
+    },
+    {
+      "schema": "public",
+      "name": "seen_transfers",
+      "columns": [
+        {
+          "name": "user_id",
+          "data_type": "TEXT",
+          "nullable": false,
+          "default_value": null,
+          "is_primary_key": true
+        },
+        {
+          "name": "transfer_id",
+          "data_type": "TEXT",
+          "nullable": false,
+          "default_value": null,
+          "is_primary_key": true
+        },
+        {
+          "name": "expires_at",
+          "data_type": "BIGINT",
+          "nullable": false,
+          "default_value": null,
+          "is_primary_key": false
+        }
+      ],
+      "indexes": [],
+      "foreign_keys": []
+    },
+    {
+      "schema": "public",
+      "name": "tofu_bootstrap",
+      "columns": [
+        {
+          "name": "user_id",
+          "data_type": "TEXT",
+          "nullable": false,
+          "default_value": null,
+          "is_primary_key": true
+        },
+        {
+          "name": "device_id",
+          "data_type": "TEXT",
+          "nullable": false,
+          "default_value": null,
+          "is_primary_key": false
+        },
+        {
+          "name": "bootstrapped_at",
+          "data_type": "BIGINT",
+          "nullable": false,
+          "default_value": null,
+          "is_primary_key": false
+        }
+      ],
+      "indexes": [],
+      "foreign_keys": []
+    },
+    {
+      "schema": "public",
+      "name": "transfer_mailbox",
+      "columns": [
+        {
+          "name": "transfer_id",
+          "data_type": "TEXT",
+          "nullable": false,
+          "default_value": null,
+          "is_primary_key": true
+        },
+        {
+          "name": "user_id",
+          "data_type": "TEXT",
+          "nullable": false,
+          "default_value": null,
+          "is_primary_key": true
+        },
+        {
+          "name": "sender_device_id",
+          "data_type": "TEXT",
+          "nullable": false,
+          "default_value": null,
+          "is_primary_key": false
+        },
+        {
+          "name": "recipient_device_id",
+          "data_type": "TEXT",
+          "nullable": false,
+          "default_value": null,
+          "is_primary_key": false
+        },
+        {
+          "name": "mode",
+          "data_type": "TEXT",
+          "nullable": false,
+          "default_value": null,
+          "is_primary_key": false
+        },
+        {
+          "name": "envelope_sha256",
+          "data_type": "TEXT",
+          "nullable": false,
+          "default_value": null,
+          "is_primary_key": false
+        },
+        {
+          "name": "envelope_json",
+          "data_type": "TEXT",
+          "nullable": false,
+          "default_value": null,
+          "is_primary_key": false
+        },
+        {
+          "name": "created_at",
+          "data_type": "BIGINT",
+          "nullable": false,
+          "default_value": null,
+          "is_primary_key": false
+        },
+        {
+          "name": "expires_at",
+          "data_type": "BIGINT",
+          "nullable": false,
+          "default_value": null,
+          "is_primary_key": false
+        }
+      ],
+      "indexes": [],
+      "foreign_keys": []
+    },
+    {
+      "schema": "public",
+      "name": "users",
+      "columns": [
+        {
+          "name": "username",
+          "data_type": "TEXT",
+          "nullable": false,
+          "default_value": null,
+          "is_primary_key": true
+        },
+        {
+          "name": "password_hash",
+          "data_type": "TEXT",
+          "nullable": false,
+          "default_value": null,
+          "is_primary_key": false
+        },
+        {
+          "name": "created_at",
+          "data_type": "BIGINT",
+          "nullable": false,
+          "default_value": null,
+          "is_primary_key": false
+        },
+        {
+          "name": "updated_at",
+          "data_type": "BIGINT",
+          "nullable": false,
+          "default_value": null,
+          "is_primary_key": false
+        }
+      ],
+      "indexes": [],
+      "foreign_keys": []
+    }
+  ]
+}

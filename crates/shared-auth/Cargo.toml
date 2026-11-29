@@ -6,20 +6,21 @@ license.workspace = true
 
 [features]
 default = []
-axum = ["dep:axum", "dep:async-trait", "dep:clrinf-adapters"]
+axum = ["dep:axum"]
 
 [dependencies]
-async-trait = { workspace = true, optional = true }
 axum = { workspace = true, optional = true }
 chrono.workspace = true
-clrinf-adapters = { workspace = true, optional = true }
+clrinf-adapters = { workspace = true, features = ["jwt-ed25519-rust-crypto"] }
 clrinf-core.workspace = true
 ed25519-dalek.workspace = true
 getrandom.workspace = true
-jsonwebtoken.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 shared-protocol.workspace = true
 thiserror.workspace = true
 uuid.workspace = true
 zeroize.workspace = true
+
+[dev-dependencies]
+base64.workspace = true

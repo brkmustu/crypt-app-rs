@@ -1,16 +1,18 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::env;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use axum::body::Bytes;
 use axum::extract::{FromRequestParts, Request, State, ws::{Message as WsMessage, WebSocket, WebSocketUpgrade}};
-use axum::http::{HeaderMap, header};
 use axum::response::{IntoResponse, Response};
-use shared_auth::{ApiError, ApiResult, AuthenticatedUser, extract_token_from_headers};
+use clrinf_adapters::VerifiedSession;
+pub use clrinf_adapters::security::{MissingOriginPolicy, OriginAllowlist, origin_allowlist_middleware};
+use shared_auth::{ApiError, ApiResult, Claims};
 use shared_db::DbStore;
 use tokio::sync::{Mutex, mpsc};
 use tokio::time::Instant;
-use tracing::{debug, error, info, warn};
+use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 const WS_CHANNEL_CAPACITY: usize = 64;
@@ -167,43 +169,23 @@ fn send_to_conns(conns: &mut DeviceConnections, user_id: &str, payload: &str) ->
     delivered
 }
 
-/// Fail-closed WebSocket `Origin` allowlist supporting browser origins and cookie-free native Bearer clients.
-#[derive(Clone, Debug)]
-pub struct OriginAllowlist {
-    allowed: HashSet<String>,
-}
-
-impl OriginAllowlist {
-    pub fn from_env() -> Result<Self, String> {
-        let raw = env::var("ALLOWED_ORIGINS")
-            .map_err(|_| "Missing required ALLOWED_ORIGINS env var".to_string())?;
-        let allowed: HashSet<String> = raw
-            .split(',')
-            .map(|s| s.trim().trim_end_matches('/').to_string())
-            .filter(|s| !s.is_empty())
-            .collect();
-        if allowed.is_empty() {
-            return Err("ALLOWED_ORIGINS must list at least one origin".to_string());
+/// Builds a fail-closed CSWSH `OriginAllowlist` from `ALLOWED_ORIGINS`, permitting missing
+/// `Origin` only for cookie-free native/mobile clients carrying `Authorization: Bearer`.
+pub fn load_origin_allowlist() -> Result<OriginAllowlist, String> {
+    let raw = env::var("ALLOWED_ORIGINS")
+        .map_err(|_| "Missing required ALLOWED_ORIGINS env var".to_string())?;
+    let mut has_origin = false;
+    for entry in raw.split(',') {
+        if !entry.trim().trim_end_matches('/').is_empty() {
+            has_origin = true;
+            break;
         }
-        Ok(Self { allowed })
     }
-
-    pub fn is_allowed_request(
-        &self,
-        origin_header: Option<&str>,
-        auth_header: Option<&str>,
-        cookie_header: Option<&str>,
-    ) -> bool {
-        if let Some(origin) = origin_header {
-            let normalized = origin.trim().trim_end_matches('/');
-            return self.allowed.contains(normalized);
-        }
-
-        // Native mobile/Tauri WebSocket clients omit `Origin`, allowed ONLY with Bearer auth and zero cookies.
-        let has_bearer = extract_token_from_headers(auth_header, None).is_some();
-        let has_cookie = cookie_header.is_some_and(|c| !c.trim().is_empty());
-        has_bearer && !has_cookie
+    if !has_origin {
+        return Err("ALLOWED_ORIGINS must list at least one origin".to_string());
     }
+    Ok(OriginAllowlist::from_csv(&raw)
+        .with_missing_origin_policy(MissingOriginPolicy::AllowOnlyWithBearerAndNoCookie))
 }
 
 fn remaining_token_ttl(exp_unix: i64) -> Duration {
@@ -213,20 +195,6 @@ fn remaining_token_ttl(exp_unix: i64) -> Duration {
         .unwrap_or(0);
     let secs = (exp_unix - now).max(0) as u64;
     Duration::from_secs(secs)
-}
-
-fn single_utf8_header(
-    headers: &HeaderMap,
-    name: header::HeaderName,
-) -> Result<Option<&str>, ()> {
-    let mut vals = headers.get_all(name).iter();
-    let Some(first) = vals.next() else {
-        return Ok(None);
-    };
-    if vals.next().is_some() {
-        return Err(());
-    }
-    first.to_str().map(Some).map_err(|_| ())
 }
 
 async fn is_ws_session_valid(
@@ -243,73 +211,39 @@ async fn is_ws_session_valid(
 }
 
 pub async fn websocket(
-    user: AuthenticatedUser,
+    VerifiedSession(claims): VerifiedSession<Claims>,
     State(manager): State<DeviceWsManager>,
-    State(origins): State<OriginAllowlist>,
     State(db): State<DbStore>,
     req: Request,
 ) -> ApiResult<Response> {
     let (mut parts, _body) = req.into_parts();
-    let headers = &parts.headers;
-    let origin_header = single_utf8_header(headers, header::ORIGIN)
-        .map_err(|()| ApiError::forbidden("ORIGIN_FORBIDDEN", "Invalid Origin header"))?;
-    let auth_header = single_utf8_header(headers, header::AUTHORIZATION)
-        .map_err(|()| ApiError::forbidden("ORIGIN_FORBIDDEN", "Invalid Authorization header"))?;
-    let mut first_cookie: Option<&str> = None;
-    for val in headers.get_all(header::COOKIE) {
-        let s = val
-            .to_str()
-            .map_err(|_| ApiError::forbidden("ORIGIN_FORBIDDEN", "Invalid Cookie header"))?;
-        if !s.trim().is_empty() && first_cookie.is_none() {
-            first_cookie = Some(s);
-        }
-    }
 
-    if !origins.is_allowed_request(origin_header, auth_header, first_cookie) {
-        warn!(user_id = %user.user_id, "Rejected WebSocket upgrade due to Origin/CSWSH policy");
-        return Err(ApiError::forbidden("ORIGIN_FORBIDDEN", "Disallowed origin"));
-    }
-
-    let device_id = user.device_id.clone().ok_or_else(|| {
-        ApiError::forbidden(
+    let device_id = claims.device_id.ok_or_else(|| {
+        ApiError::forbidden_code(
             "DEVICE_TOKEN_REQUIRED",
             "Device-bound JWT required for vault WebSocket stream",
         )
     })?;
 
-    let now = chrono::Utc::now().timestamp();
-    if db.is_jti_revoked(&user.session_id, now).await.map_err(|err| {
-        error!("ScramDB revocation check failed on WS upgrade: {err}");
-        ApiError::service_unavailable("DB_UNAVAILABLE", "Database unavailable")
-    })? {
-        return Err(ApiError::unauthorized("TOKEN_REVOKED", "Session token revoked"));
-    }
-
-    if !db.is_device_trusted(&user.user_id, &device_id).await.map_err(|err| {
-        error!("ScramDB device check failed on WS upgrade: {err}");
-        ApiError::service_unavailable("DB_UNAVAILABLE", "Database unavailable")
-    })? {
-        return Err(ApiError::unauthorized("DEVICE_UNTRUSTED", "Device is untrusted or revoked"));
-    }
-
-    let (conn_id, rx) = manager.register(&user.user_id, &device_id).await.map_err(|_| {
-        ApiError::too_many_requests(
+    let (conn_id, rx) = manager.register(&claims.sub, &device_id).await.map_err(|_| {
+        ApiError::too_many_requests_code(
             "WS_CAPACITY_EXCEEDED",
             "Too many active WebSocket connections for device",
+            None,
         )
     })?;
 
     let ws = match WebSocketUpgrade::from_request_parts(&mut parts, &()).await {
         Ok(ws) => ws,
         Err(err) => {
-            manager.remove(&user.user_id, &device_id, conn_id).await;
+            manager.remove(&claims.sub, &device_id, conn_id).await;
             return Ok(err.into_response());
         }
     };
 
-    let user_id = user.user_id;
-    let session_id = user.session_id;
-    let token_ttl = remaining_token_ttl(user.claims.exp);
+    let user_id = claims.sub;
+    let session_id = claims.jti;
+    let token_ttl = remaining_token_ttl(claims.exp);
 
     info!(conn_id = %conn_id, user_id = %user_id, device_id = %device_id, "Device WebSocket connected");
 
@@ -366,7 +300,7 @@ async fn handle_socket(
                             warn!(conn_id = %conn_id, user_id = %user_id, device_id = %device_id, "Closing WS on post-upgrade revocation");
                             break;
                         }
-                        if !matches!(tokio::time::timeout(SEND_TIMEOUT, socket.send(WsMessage::Text(msg))).await, Ok(Ok(()))) {
+                        if !matches!(tokio::time::timeout(SEND_TIMEOUT, socket.send(WsMessage::Text(msg.into()))).await, Ok(Ok(()))) {
                             break;
                         }
                     }
@@ -382,7 +316,7 @@ async fn handle_socket(
                     warn!(conn_id = %conn_id, user_id = %user_id, "Closing unresponsive WebSocket");
                     break;
                 }
-                if !matches!(tokio::time::timeout(SEND_TIMEOUT, socket.send(WsMessage::Ping(Vec::new()))).await, Ok(Ok(()))) {
+                if !matches!(tokio::time::timeout(SEND_TIMEOUT, socket.send(WsMessage::Ping(Bytes::new()))).await, Ok(Ok(()))) {
                     break;
                 }
             }
@@ -440,17 +374,45 @@ mod tests {
 
     #[test]
     fn origin_allowlist_requires_exact_match_and_allows_native_bearer_without_cookie() {
-        let mut allowed = HashSet::new();
-        allowed.insert("http://localhost:5173".to_string());
-        let list = OriginAllowlist { allowed };
+        use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 
-        assert!(list.is_allowed_request(Some("http://localhost:5173"), None, Some("crypt_session=a")));
-        assert!(list.is_allowed_request(Some("http://localhost:5173/"), None, None));
-        assert!(!list.is_allowed_request(Some("http://evil.example"), Some("Bearer tok"), None));
+        let list = OriginAllowlist::from_csv("http://localhost:5173/")
+            .with_missing_origin_policy(MissingOriginPolicy::AllowOnlyWithBearerAndNoCookie);
+
+        let validate = |origins: &[&str], auth: Option<&str>, cookie: Option<&str>| {
+            let mut headers = HeaderMap::new();
+            for o in origins {
+                headers.append(header::ORIGIN, HeaderValue::from_str(o).unwrap());
+            }
+            if let Some(a) = auth {
+                headers.insert(header::AUTHORIZATION, HeaderValue::from_str(a).unwrap());
+            }
+            if let Some(c) = cookie {
+                headers.insert(header::COOKIE, HeaderValue::from_str(c).unwrap());
+            }
+            list.validate_headers(&headers)
+        };
+
+        assert!(validate(&["http://localhost:5173"], None, Some("crypt_session=a")).is_ok());
+        assert!(validate(&["http://localhost:5173/"], None, None).is_ok());
+        assert_eq!(
+            validate(&["http://evil.example"], Some("Bearer tok"), None).unwrap_err().status(),
+            StatusCode::FORBIDDEN
+        );
+        // Duplicate Origin headers -> fail closed (MULTIPLE_ORIGINS)
+        assert_eq!(
+            validate(&["http://localhost:5173", "http://evil.example"], Some("Bearer tok"), None)
+                .unwrap_err()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
         // Native Bearer without Origin and without Cookie -> allowed
-        assert!(list.is_allowed_request(None, Some("Bearer tok"), None));
+        assert!(validate(&[], Some("Bearer tok"), None).is_ok());
         // Missing Origin WITH cookie -> blocked (CSWSH defense)
-        assert!(!list.is_allowed_request(None, Some("Bearer tok"), Some("crypt_session=a")));
-        assert!(!list.is_allowed_request(None, None, None));
+        assert_eq!(
+            validate(&[], Some("Bearer tok"), Some("crypt_session=a")).unwrap_err().status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(validate(&[], None, None).unwrap_err().status(), StatusCode::FORBIDDEN);
     }
 }
