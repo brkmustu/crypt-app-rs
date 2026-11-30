@@ -87,10 +87,10 @@ fn extract_cookie(resp: &RawHttpResp, name: &str) -> String {
     for (k, v) in &resp.headers {
         if k.eq_ignore_ascii_case("set-cookie") {
             let prefix = format!("{name}=");
-            if let Some(first) = v.split(';').next() {
-                if let Some(val) = first.trim().strip_prefix(&prefix) {
-                    return val.to_string();
-                }
+            if let Some(first) = v.split(';').next()
+                && let Some(val) = first.trim().strip_prefix(&prefix)
+            {
+                return val.to_string();
             }
         }
     }

@@ -84,14 +84,13 @@ impl SessionValidator<Claims> for KeyGateSessionValidator {
             {
                 return Err(ClrinfAuthError::SessionRevoked);
             }
-            if let Some(dev_id) = device_id {
-                if !db
+            if let Some(dev_id) = device_id
+                && !db
                     .is_device_trusted(&user_id, &dev_id)
                     .await
                     .map_err(|e| ClrinfAuthError::Other(e.to_string()))?
-                {
-                    return Err(ClrinfAuthError::SessionRevoked);
-                }
+            {
+                return Err(ClrinfAuthError::SessionRevoked);
             }
             Ok(())
         })
@@ -896,17 +895,17 @@ async fn main() -> std::io::Result<()> {
         }
     };
 
-    if let Some(db_store) = &db {
-        if !users_map.is_empty() {
-            let now = chrono::Utc::now().timestamp();
-            db_store
-                .seed_users_if_missing(&users_map, now)
-                .await
-                .unwrap_or_else(|e| {
-                    error!("Failed to seed users into ScramDB: {e}");
-                    std::process::exit(1);
-                });
-        }
+    if let Some(db_store) = &db
+        && !users_map.is_empty()
+    {
+        let now = chrono::Utc::now().timestamp();
+        db_store
+            .seed_users_if_missing(&users_map, now)
+            .await
+            .unwrap_or_else(|e| {
+                error!("Failed to seed users into ScramDB: {e}");
+                std::process::exit(1);
+            });
     }
     let users = Arc::new(users_map);
 

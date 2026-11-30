@@ -183,11 +183,11 @@ impl KeyStore {
 
     /// Persist keystore atomically using an unpredictable `create_new` temp file; on Unix enforces 0600 permissions.
     pub fn save_to_file(&self, path: &Path) -> Result<(), CryptError> {
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)
-                    .map_err(|e| CryptError::KeyStoreError(format!("Failed to create dir: {e}")))?;
-            }
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)
+                .map_err(|e| CryptError::KeyStoreError(format!("Failed to create dir: {e}")))?;
         }
 
         let mut records = HashMap::with_capacity(self.keys.len());

@@ -504,12 +504,12 @@ impl VaultBlob {
         kdf: KdfParams,
         with_recovery_key: bool,
     ) -> Result<(Self, Option<RecoveryKey>), VaultError> {
-        if let Some(ref pid) = new_parent_id {
-            if pid.trim().is_empty() {
-                return Err(VaultError::InvalidInput(
-                    "new_parent_id must not be empty".to_string(),
-                ));
-            }
+        if let Some(ref pid) = new_parent_id
+            && pid.trim().is_empty()
+        {
+            return Err(VaultError::InvalidInput(
+                "new_parent_id must not be empty".to_string(),
+            ));
         }
         validate_depth_for_parent(new_parent_id.as_deref(), new_depth)
             .map_err(|_| VaultError::DepthLimitExceeded(MAX_VAULT_DEPTH))?;
@@ -821,12 +821,12 @@ fn compute_key_slots_mac(
 
 fn validate_child_lineage(vault_id: &str, payload: &VaultPayload) -> Result<(), VaultError> {
     for item in &payload.items {
-        if let VaultItem::NestedVault(child) = item {
-            if child.parent_vault_id.as_deref() != Some(vault_id) {
-                return Err(VaultError::InvalidInput(
-                    "NestedVault parent_vault_id does not match container vault_id".to_string(),
-                ));
-            }
+        if let VaultItem::NestedVault(child) = item
+            && child.parent_vault_id.as_deref() != Some(vault_id)
+        {
+            return Err(VaultError::InvalidInput(
+                "NestedVault parent_vault_id does not match container vault_id".to_string(),
+            ));
         }
     }
     Ok(())

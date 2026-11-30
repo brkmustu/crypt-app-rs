@@ -16,7 +16,7 @@ members = [
 
 [workspace.package]
 version = "0.2.0"
-edition = "2021"
+edition = "2024"
 license = "MIT"
 
 [workspace.dependencies]
@@ -52,10 +52,10 @@ axum = { version = "0.8", features = ["ws"] }
 futures-util = "0.3"
 tokio = { version = "1.43", features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal", "fs"] }
 iggy = "0.12"
-parsql = { version = "0.6.6", registry = "local" }
-clrinf-core = { version = "0.2.3", registry = "local" }
-clrinf-adapters = { version = "0.2.3", registry = "local" }
-clrinf-parsql = { version = "0.2.3", registry = "local" }
+parsql = { version = "0.6.7", registry = "local" }
+clrinf-core = { version = "0.2.4", registry = "local" }
+clrinf-adapters = { version = "0.2.4", registry = "local" }
+clrinf-parsql = { version = "0.2.4", registry = "local" }
 
 # Serialization, errors & observability
 serde = { version = "1.0", features = ["derive"] }

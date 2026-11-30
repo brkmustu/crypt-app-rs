@@ -5,7 +5,7 @@ use axum::extract::{FromRef, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
-use clrinf_adapters::{ServiceBuilder, health_router};
+use clrinf_adapters::{ServiceBuilder, extract_header_token, health_router};
 use shared_auth::{ApiError, ApiResult, AuthenticatedUser, JwtVerifier, crypt_context_config};
 use shared_db::DbStore;
 use tracing::{error, info, warn};
@@ -27,10 +27,7 @@ async fn verify(
     user: AuthenticatedUser,
     State(state): State<ValidatorState>,
 ) -> ApiResult<Response> {
-    let original_uri = headers
-        .get("X-Original-URI")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
+    let original_uri = extract_header_token(&headers, "X-Original-URI").unwrap_or("");
     if (original_uri.starts_with("/api/vault/") || original_uri.starts_with("/ws/vault/"))
         && user.device_id.is_none()
     {
@@ -70,10 +67,10 @@ async fn verify(
     if let Ok(v) = HeaderValue::from_str(&user.session_id) {
         resp_headers.insert("X-Auth-Session", v);
     }
-    if let Some(device_id) = user.device_id {
-        if let Ok(v) = HeaderValue::from_str(&device_id) {
-            resp_headers.insert("X-Auth-Device", v);
-        }
+    if let Some(device_id) = user.device_id
+        && let Ok(v) = HeaderValue::from_str(&device_id)
+    {
+        resp_headers.insert("X-Auth-Device", v);
     }
     Ok((StatusCode::NO_CONTENT, resp_headers).into_response())
 }

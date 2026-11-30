@@ -177,23 +177,23 @@ fn load_revocations_file(path: &Path) -> Result<HashMap<String, i64>, AuthError>
         if trimmed.is_empty() {
             continue;
         }
-        if let Some((jti, exp_str)) = trimmed.split_once(' ') {
-            if let Ok(exp) = exp_str.trim().parse::<i64>() {
-                if exp >= now && !jti.trim().is_empty() {
-                    map.insert(jti.trim().to_string(), exp);
-                }
-            }
+        if let Some((jti, exp_str)) = trimmed.split_once(' ')
+            && let Ok(exp) = exp_str.trim().parse::<i64>()
+            && exp >= now
+            && !jti.trim().is_empty()
+        {
+            map.insert(jti.trim().to_string(), exp);
         }
     }
     Ok(map)
 }
 
 fn save_revocations_file(path: &Path, entries: &HashMap<String, i64>) -> Result<(), AuthError> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)
-                .map_err(|e| AuthError::ConfigError(format!("Failed to create dir: {e}")))?;
-        }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .map_err(|e| AuthError::ConfigError(format!("Failed to create dir: {e}")))?;
     }
 
     let mut content = String::new();
@@ -435,10 +435,10 @@ impl JwtVerifier {
             ));
         }
 
-        if let Some(store) = &self.revocations {
-            if store.is_revoked(&claims.jti) {
-                return Err(ClrinfAuthError::SessionRevoked);
-            }
+        if let Some(store) = &self.revocations
+            && store.is_revoked(&claims.jti)
+        {
+            return Err(ClrinfAuthError::SessionRevoked);
         }
 
         Ok(claims)

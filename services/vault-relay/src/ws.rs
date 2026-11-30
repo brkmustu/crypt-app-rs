@@ -174,18 +174,12 @@ fn send_to_conns(conns: &mut DeviceConnections, user_id: &str, payload: &str) ->
 pub fn load_origin_allowlist() -> Result<OriginAllowlist, String> {
     let raw = env::var("ALLOWED_ORIGINS")
         .map_err(|_| "Missing required ALLOWED_ORIGINS env var".to_string())?;
-    let mut has_origin = false;
-    for entry in raw.split(',') {
-        if !entry.trim().trim_end_matches('/').is_empty() {
-            has_origin = true;
-            break;
-        }
-    }
-    if !has_origin {
+    let allowlist = OriginAllowlist::from_csv(&raw)
+        .with_missing_origin_policy(MissingOriginPolicy::AllowOnlyWithBearerAndNoCookie);
+    if allowlist.is_empty() {
         return Err("ALLOWED_ORIGINS must list at least one origin".to_string());
     }
-    Ok(OriginAllowlist::from_csv(&raw)
-        .with_missing_origin_policy(MissingOriginPolicy::AllowOnlyWithBearerAndNoCookie))
+    Ok(allowlist)
 }
 
 fn remaining_token_ttl(exp_unix: i64) -> Duration {
