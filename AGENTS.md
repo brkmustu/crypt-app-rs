@@ -22,3 +22,4 @@ Source of truth: `clrinf.rules.toml`. Regenerate with `clrinf agents sync`; do n
 - Service `key-gate` lives in `services/key-gate`
 - Service `vault-relay` lives in `services/vault-relay`
 <!-- clrinf:end -->
+
