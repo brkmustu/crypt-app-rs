@@ -1,0 +1,12 @@
+[scope.tables]
+encrypted_vaults = "user_id"
+encrypted_chunks = "user_id"
+transfer_mailbox = "user_id"
+devices = "user_id"
+auth_challenges = "user_id"
+local_device_identities = "user_id"
+local_vaults = "user_id"
+local_chunks = "user_id"
+trusted_devices = "user_id"
+pending_outbox = "user_id"
+seen_transfer_ids = "user_id"

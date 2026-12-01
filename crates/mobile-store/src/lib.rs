@@ -923,7 +923,8 @@ impl MobileStore {
         Ok(self
             .db
             .exec(sql_exec!(
-                "DELETE FROM seen_transfer_ids WHERE expires_at <= :now",
+                // Global TTL expiry cleanup across all users.
+                unscoped "DELETE FROM seen_transfer_ids WHERE expires_at <= :now",
                 now
             ))
             .await?)

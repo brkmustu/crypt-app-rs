@@ -351,7 +351,8 @@ impl DbStore {
         Ok(self
             .pool
             .fetch_optional(&sql_query!(
-                "SELECT :cols(DeviceRecord) FROM devices WHERE device_id = :device_id" => DeviceRecord,
+                // Auth / registration lookup by globally unique device_id prior to user scoping.
+                unscoped "SELECT :cols(DeviceRecord) FROM devices WHERE device_id = :device_id" => DeviceRecord,
                 device_id
             ))
             .await?)
@@ -693,7 +694,8 @@ impl DbStore {
         let deleted = self
             .pool
             .exec(&sql_exec!(
-                "DELETE FROM transfer_mailbox WHERE expires_at < :now_ts",
+                // Global TTL expiry cleanup across all users.
+                unscoped "DELETE FROM transfer_mailbox WHERE expires_at < :now_ts",
                 now_ts
             ))
             .await?;
