@@ -308,6 +308,7 @@ struct UpsertLocalVault {
 #[select_columns]
 #[default_order_by("updated_at DESC")]
 struct LocalVaultFilter {
+    #[scope]
     #[filter(op = "eq")]
     user_id: String,
     #[filter(op = "is_null", column = "deleted_at")]
@@ -1127,6 +1128,7 @@ mod tests {
         );
         assert!(store.list_local_vaults("alice", false).await.unwrap().is_empty());
         assert_eq!(store.list_local_vaults("alice", true).await.unwrap().len(), 1);
+        assert!(store.list_local_vaults("bob", true).await.unwrap().is_empty());
 
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);

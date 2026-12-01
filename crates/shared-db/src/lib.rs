@@ -151,6 +151,7 @@ struct InsertUser<'a> {
 #[select_columns]
 #[default_order_by("updated_at ASC")]
 struct VaultFilter<'a> {
+    #[scope]
     #[filter(op = "eq")]
     user_id: &'a str,
     #[filter(op = "gte", column = "updated_at")]
@@ -161,6 +162,7 @@ struct VaultFilter<'a> {
 
 #[derive(Updateable, UpdateParams)]
 #[table("encrypted_vaults")]
+#[scope("user_id")]
 #[update("parent_vault_id, vault_blob_json, updated_by_device_id, updated_at")]
 #[update_expr("deleted_at = NULL")]
 #[where_clause("vault_id = :vault_id AND user_id = :user_id")]
@@ -783,5 +785,28 @@ impl DbStore {
             ))
             .await?;
         Ok(deleted == 1)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use parsql::core::dialect::Postgres;
+    use parsql::core::traits::{DynamicQuery, SqlCommand};
+
+    #[test]
+    fn scoped_vault_filter_and_update_enforce_user_isolation() {
+        let filter = VaultFilter {
+            user_id: "alice",
+            since_ts: Some(1_700_000_000),
+            page: None,
+        };
+        let (sql, params) = filter.build_query().unwrap();
+        assert!(sql.contains("\"user_id\" = $1"), "unexpected SQL: {sql}");
+        assert_eq!(params.len(), 2);
+
+        let update_sql = <UpdateEncryptedVault<'_> as SqlCommand<Postgres>>::SQL;
+        assert!(update_sql.contains("user_id = $6"), "unexpected SQL: {update_sql}");
+        assert!(update_sql.contains("\"revision\" = $7"), "unexpected SQL: {update_sql}");
     }
 }
