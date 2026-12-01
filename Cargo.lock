@@ -835,9 +835,9 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
 name = "clrinf-adapters"
-version = "0.2.3"
+version = "0.2.1"
 source = "registry+file:///C:/Users/dsi/.cargo/local-registry/index"
-checksum = "6d132d766cfb09309b6e42795a18d5bcd143bab5c68820176e3ec73aae548823"
+checksum = "3d172bfd7fd0b9c354ea499a41f04fa87e412e7fef44973fed0ed1cc82abc812"
 dependencies = [
  "async-trait",
  "axum",
@@ -854,9 +854,9 @@ dependencies = [
 
 [[package]]
 name = "clrinf-core"
-version = "0.2.3"
+version = "0.2.1"
 source = "registry+file:///C:/Users/dsi/.cargo/local-registry/index"
-checksum = "c23367aafbaa2b2166baea2915fc675b41b681ecb8b53c805683700cb223d51b"
+checksum = "823e9f74bfc21f3a21bdbcd179f706011f16ff6474c14f80fb430d1432225540"
 dependencies = [
  "async-trait",
  "chrono",
@@ -869,9 +869,9 @@ dependencies = [
 
 [[package]]
 name = "clrinf-parsql"
-version = "0.2.3"
+version = "0.2.1"
 source = "registry+file:///C:/Users/dsi/.cargo/local-registry/index"
-checksum = "2c678eb87ccc77b4c381a839030a623e9a86da4be08566f0054b45f77d2f7128"
+checksum = "8f1bc7074c780a3984202eca21e3ba67f371e71f8fa19aa5aecbcad8f2574943"
 dependencies = [
  "async-trait",
  "clrinf-adapters",
@@ -3696,9 +3696,9 @@ dependencies = [
 
 [[package]]
 name = "parsql"
-version = "0.6.3"
+version = "0.6.1"
 source = "registry+file:///C:/Users/dsi/.cargo/local-registry/index"
-checksum = "d32df6b763899b7ed0127d87e1db008518b40aa729a4ba62110bc04a8add9571"
+checksum = "c6ac5634e5d651ed0478dcd70473b565d05f2544a1b5e027637b882f3a497e89"
 dependencies = [
  "parsql-core",
  "parsql-macros",
@@ -3710,9 +3710,9 @@ dependencies = [
 
 [[package]]
 name = "parsql-core"
-version = "0.6.3"
+version = "0.6.1"
 source = "registry+file:///C:/Users/dsi/.cargo/local-registry/index"
-checksum = "72ba0e8834ae8dd5c96b12df491582218a3542262a3cb3a859c8c1a3ed107568"
+checksum = "8626e58b398f380320aef3dc5a1aef20c6e3b94aa5787d07aa44b6819150df51"
 dependencies = [
  "rusqlite",
  "thiserror 2.0.21",
@@ -3721,9 +3721,9 @@ dependencies = [
 
 [[package]]
 name = "parsql-deadpool-postgres"
-version = "0.6.3"
+version = "0.6.1"
 source = "registry+file:///C:/Users/dsi/.cargo/local-registry/index"
-checksum = "0c62bade6b4fd609cf5fccd7906531d493c9b96b2e2100e963fb75cb4905e9e9"
+checksum = "78045d1a78de2b28c507690a871e4f089e79c3ca1500d50219b0e43c4b789fbb"
 dependencies = [
  "async-trait",
  "deadpool-postgres",
@@ -3734,9 +3734,9 @@ dependencies = [
 
 [[package]]
 name = "parsql-macros"
-version = "0.6.3"
+version = "0.6.1"
 source = "registry+file:///C:/Users/dsi/.cargo/local-registry/index"
-checksum = "d9028b774868dadbc0443b895b0442de2d176527230f20c24a01be7af9576db6"
+checksum = "0b01a7c105d07419d30e624fb09e702a84cf9d104a04c94b1283729353372344"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -3747,9 +3747,9 @@ dependencies = [
 
 [[package]]
 name = "parsql-migrations"
-version = "0.6.3"
+version = "0.6.1"
 source = "registry+file:///C:/Users/dsi/.cargo/local-registry/index"
-checksum = "c2e0cc242c26de2d3289a6433305ec1a5192826e3b831469abb566284c574ebb"
+checksum = "28cfe832584f078c8e0cada58e75eb8f4f969c2a976c0d663b3f1b75884a184a"
 dependencies = [
  "async-trait",
  "chrono",
@@ -3766,9 +3766,9 @@ dependencies = [
 
 [[package]]
 name = "parsql-scramdb"
-version = "0.6.3"
+version = "0.6.1"
 source = "registry+file:///C:/Users/dsi/.cargo/local-registry/index"
-checksum = "0f3d5c6c78bf5919e5c0da21932210dacf47c09a09d304919c948b6ed93a150a"
+checksum = "609ba5310b63caa97c763d475e0dea20c79848afd9350665303f0fd58da894ea"
 dependencies = [
  "async-trait",
  "deadpool-postgres",
@@ -3785,9 +3785,9 @@ dependencies = [
 
 [[package]]
 name = "parsql-sqlite"
-version = "0.6.3"
+version = "0.6.1"
 source = "registry+file:///C:/Users/dsi/.cargo/local-registry/index"
-checksum = "6ffadb8569225ada1799fb59091a7f6c5c47d500fb6c3ba1a5cfe941592f7239"
+checksum = "df3837206dc4d429346c33690233a4258ab18ff02676b32a4de6711acc01c9fe"
 dependencies = [
  "async-trait",
  "parsql-core",
@@ -3798,9 +3798,9 @@ dependencies = [
 
 [[package]]
 name = "parsql-tokio-postgres"
-version = "0.6.3"
+version = "0.6.1"
 source = "registry+file:///C:/Users/dsi/.cargo/local-registry/index"
-checksum = "dc7670e405f6ac8ac5ba1ab3d6bb0015ee8d179c60ef1e5abee5d0a14e0c86a2"
+checksum = "c55a26bea85d793acbfcab36bffd29d37c12806e7b304142d82e3e0a86e54392"
 dependencies = [
  "async-trait",
  "parsql-core",
