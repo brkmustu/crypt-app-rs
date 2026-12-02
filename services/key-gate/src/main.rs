@@ -21,7 +21,6 @@ use clrinf_adapters::{
     ConcurrencyGuard, ServiceBuilder, SessionCookieBuilder, TypedAuthConfig, VerifiedSession,
     health_router, typed_auth_middleware, with_no_store,
 };
-use clrinf_core::auth::{AuthError as ClrinfAuthError, AuthResult as ClrinfAuthResult, SessionValidator};
 use clrinf_core::{RequestContext, RulePipeline};
 use serde::{Deserialize, Serialize};
 use shared_auth::{
@@ -58,43 +57,6 @@ struct AppState {
     argon2_guard: ConcurrencyGuard,
     revocations: Option<RevocationStore>,
     db: Option<DbStore>,
-}
-
-struct KeyGateSessionValidator {
-    db: Option<DbStore>,
-}
-
-impl SessionValidator<Claims> for KeyGateSessionValidator {
-    fn validate_session(
-        &self,
-        claims: &Claims,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ClrinfAuthResult<()>> + Send + '_>> {
-        let jti = claims.jti.clone();
-        let user_id = claims.sub.clone();
-        let device_id = claims.device_id.clone();
-        Box::pin(async move {
-            let Some(db) = &self.db else {
-                return Ok(());
-            };
-            let now = chrono::Utc::now().timestamp();
-            if db
-                .is_jti_revoked(&jti, now)
-                .await
-                .map_err(|e| ClrinfAuthError::Other(e.to_string()))?
-            {
-                return Err(ClrinfAuthError::SessionRevoked);
-            }
-            if let Some(dev_id) = device_id
-                && !db
-                    .is_device_trusted(&user_id, &dev_id)
-                    .await
-                    .map_err(|e| ClrinfAuthError::Other(e.to_string()))?
-            {
-                return Err(ClrinfAuthError::SessionRevoked);
-            }
-            Ok(())
-        })
-    }
 }
 
 #[derive(Deserialize)]
@@ -945,9 +907,26 @@ async fn main() -> std::io::Result<()> {
         .with_wait_timeout(Duration::from_secs(2))
         .with_error_code("RATE_LIMITED", "Too many concurrent login requests");
 
+    let session_db = db.clone();
     let auth_cfg = TypedAuthConfig::new(Arc::new(verifier))
         .with_cookie_name(SESSION_COOKIE_NAME)
-        .with_session_validator(Arc::new(KeyGateSessionValidator { db: db.clone() }));
+        .with_session_check(move |claims: Claims| {
+            let db = session_db.clone();
+            async move {
+                match db {
+                    Some(db) => {
+                        db.validate_claims_session(
+                            &claims.jti,
+                            &claims.sub,
+                            claims.device_id.as_deref(),
+                            false,
+                        )
+                        .await
+                    }
+                    None => Ok(()),
+                }
+            }
+        });
 
     let state = AppState {
         issuer,

@@ -191,19 +191,6 @@ fn remaining_token_ttl(exp_unix: i64) -> Duration {
     Duration::from_secs(secs)
 }
 
-async fn is_ws_session_valid(
-    db: &DbStore,
-    user_id: &str,
-    device_id: &str,
-    session_id: &str,
-) -> bool {
-    let now = chrono::Utc::now().timestamp();
-    if !matches!(db.is_jti_revoked(session_id, now).await, Ok(false)) {
-        return false;
-    }
-    matches!(db.is_device_trusted(user_id, device_id).await, Ok(true))
-}
-
 pub async fn websocket(
     VerifiedSession(claims): VerifiedSession<Claims>,
     State(manager): State<DeviceWsManager>,
@@ -290,7 +277,11 @@ async fn handle_socket(
             outbound = rx.recv() => {
                 match outbound {
                     Some(msg) => {
-                        if !is_ws_session_valid(&db, &user_id, &device_id, &session_id).await {
+                        if db
+                            .validate_claims_session(&session_id, &user_id, Some(&device_id), true)
+                            .await
+                            .is_err()
+                        {
                             warn!(conn_id = %conn_id, user_id = %user_id, device_id = %device_id, "Closing WS on post-upgrade revocation");
                             break;
                         }
@@ -302,7 +293,11 @@ async fn handle_socket(
                 }
             }
             _ = ping_timer.tick() => {
-                if !is_ws_session_valid(&db, &user_id, &device_id, &session_id).await {
+                if db
+                    .validate_claims_session(&session_id, &user_id, Some(&device_id), true)
+                    .await
+                    .is_err()
+                {
                     warn!(conn_id = %conn_id, user_id = %user_id, device_id = %device_id, "Evicting revoked device/session WebSocket");
                     break;
                 }

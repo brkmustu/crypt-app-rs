@@ -16,7 +16,6 @@ use clrinf_adapters::{
     ServiceBuilder, TypedAuthConfig, VerifiedSession, graceful_shutdown_signal,
     typed_auth_middleware,
 };
-use clrinf_core::auth::{AuthError as ClrinfAuthError, AuthResult as ClrinfAuthResult, SessionValidator};
 use clrinf_core::{RequestContext, RulePipeline};
 use futures_util::StreamExt;
 use iggy::prelude::*;
@@ -62,46 +61,6 @@ impl FromRef<AppState> for DeviceWsManager {
 impl FromRef<AppState> for DbStore {
     fn from_ref(state: &AppState) -> Self {
         state.db.clone()
-    }
-}
-
-struct VaultDeviceSessionValidator {
-    db: DbStore,
-}
-
-impl SessionValidator<Claims> for VaultDeviceSessionValidator {
-    fn validate_session(
-        &self,
-        claims: &Claims,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ClrinfAuthResult<()>> + Send + '_>> {
-        let jti = claims.jti.clone();
-        let user_id = claims.sub.clone();
-        let device_id = claims.device_id.clone();
-        Box::pin(async move {
-            let Some(dev_id) = device_id else {
-                return Err(ClrinfAuthError::Forbidden(
-                    "Device-bound JWT is required for vault relay operations".to_string(),
-                ));
-            };
-            let now = chrono::Utc::now().timestamp();
-            if self
-                .db
-                .is_jti_revoked(&jti, now)
-                .await
-                .map_err(|e| ClrinfAuthError::Other(e.to_string()))?
-            {
-                return Err(ClrinfAuthError::SessionRevoked);
-            }
-            if !self
-                .db
-                .is_device_trusted(&user_id, &dev_id)
-                .await
-                .map_err(|e| ClrinfAuthError::Other(e.to_string()))?
-            {
-                return Err(ClrinfAuthError::SessionRevoked);
-            }
-            Ok(())
-        })
     }
 }
 
@@ -872,9 +831,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         IggyClient::builder_from_connection_string(iggy_cfg.connection_string.as_str())?.build()?;
     sync_consumer_client.connect().await?;
 
+    let session_db = db.clone();
     let auth_cfg = TypedAuthConfig::new(Arc::new(verifier))
         .with_cookie_name(SESSION_COOKIE_NAME)
-        .with_session_validator(Arc::new(VaultDeviceSessionValidator { db: db.clone() }));
+        .with_session_check(move |claims: Claims| {
+            let db = session_db.clone();
+            async move {
+                db.validate_claims_session(
+                    &claims.jti,
+                    &claims.sub,
+                    claims.device_id.as_deref(),
+                    true,
+                )
+                .await
+            }
+        });
 
     let ws_manager = DeviceWsManager::new();
     let health_probes = vec![db.health_probe()];

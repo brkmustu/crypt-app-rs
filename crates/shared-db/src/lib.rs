@@ -4,6 +4,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use clrinf_adapters::AppError;
+use clrinf_core::auth::AuthError as ClrinfAuthError;
 use clrinf_core::{HealthProbe, ReplayGuard};
 use clrinf_parsql::{
     ParsqlErrorExt, ParsqlScramDbReplayGuard, ReplayResultExt, ReplaySchema, ScramDbProbe,
@@ -454,6 +455,38 @@ impl DbStore {
             .is_revoked("", jti)
             .await
             .into_parsql_error()?)
+    }
+
+    /// Validates an authenticated JWT session against ScramDB revocation and device trust state.
+    pub async fn validate_claims_session(
+        &self,
+        jti: &str,
+        user_id: &str,
+        device_id: Option<&str>,
+        require_device: bool,
+    ) -> Result<(), ClrinfAuthError> {
+        if require_device && device_id.is_none() {
+            return Err(ClrinfAuthError::Forbidden(
+                "Device-bound JWT is required for vault relay operations".to_string(),
+            ));
+        }
+        let now = chrono::Utc::now().timestamp();
+        if self
+            .is_jti_revoked(jti, now)
+            .await
+            .map_err(|e| ClrinfAuthError::Other(e.to_string()))?
+        {
+            return Err(ClrinfAuthError::SessionRevoked);
+        }
+        if let Some(dev_id) = device_id
+            && !self
+                .is_device_trusted(user_id, dev_id)
+                .await
+                .map_err(|e| ClrinfAuthError::Other(e.to_string()))?
+        {
+            return Err(ClrinfAuthError::SessionRevoked);
+        }
+        Ok(())
     }
 
     pub async fn create_challenge(&self, rec: &AuthChallengeRecord) -> Result<(), DbError> {
